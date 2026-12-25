@@ -424,7 +424,7 @@
       const firma = /^(?:by|por|written by|escrito por)\s+((?:\p{Lu}[\p{L}'’.-]+|de|del|la|van|von)(?:\s+(?:\p{Lu}[\p{L}'’.-]+|de|del|la|van|von)){0,4})/u.exec(x.replace(/^(By|Por|Written by|Escrito por)\b/, (m) => m.toLowerCase()).replace(/\s+(published|last updated|updated|publicado|on|el)\b.*$/i, ''));
       if (firma && palabras < 40 && x.length < 140) { autor = autor || `Por ${firma[1]}`; continue; }
       if (corto && x.length < 70) continue;                          // etiquetas sueltas, botones, fechas
-      if (saltando) { if (x.length < 120 || !cierra(x) || enl > 0.4) continue; saltando = false; }
+      if (saltando) { if (x.length < 120 || !cierra(x) || enl > (x.length > 250 ? 0.75 : 0.4)) continue; saltando = false; }
       sumar({ t: 'p', x: x.replace(/\s*\((image|photo) credit:[^)]*\)\s*$/i, '') });
     }
     // 3. cierre: sin imágenes, pies ni títulos colgando después del último párrafo
