@@ -1,17 +1,26 @@
 /* Radar · service worker. Sube CACHE_VERSION en cada cambio de la app. */
-const CACHE_VERSION = 'radar-v1.1.2';
+const CACHE_VERSION = 'radar-v2.0.0';
 const SHELL = `${CACHE_VERSION}-shell`;
 const DATOS = 'radar-datos';
 const IMAGENES = 'radar-img';
-const MAX_IMAGENES = 160;
+const MAX_IMAGENES = 300;
 
-const ARCHIVOS = [
-  './', 'index.html', 'styles.css', 'app.js', 'config.js', 'manifest.webmanifest', 'vendor/Readability.js',
+// Sin estos la app no abre; sin los de EXTRAS solo pierde detalles.
+const ARCHIVOS = ['./', 'index.html', 'styles.css', 'app.js', 'config.js'];
+const EXTRAS = [
+  'manifest.webmanifest', 'icons/lib/Readability.js',
+  'icons/fuentes/barlow-semi-condensed-latin-400-normal.woff2', 'icons/fuentes/barlow-semi-condensed-latin-600-normal.woff2',
+  'icons/fuentes/literata-latin-wght-normal.woff2', 'icons/fuentes/b612-mono-latin-400-normal.woff2',
   'icons/icon-192.png', 'icons/icon-512.png', 'icons/maskable-512.png', 'icons/apple-touch-icon.png', 'icons/favicon-64.png',
 ];
 
 self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(SHELL).then((c) => c.addAll(ARCHIVOS)).then(() => self.skipWaiting()));
+  e.waitUntil((async () => {
+    const c = await caches.open(SHELL);
+    await c.addAll(ARCHIVOS.map((u) => new Request(u, { cache: 'reload' })));
+    await Promise.allSettled(EXTRAS.map((u) => c.add(new Request(u, { cache: 'reload' }))));
+    await self.skipWaiting();
+  })());
 });
 
 self.addEventListener('activate', (e) => {
@@ -44,7 +53,8 @@ self.addEventListener('fetch', (e) => {
         return r;
       } catch {
         const c = await caches.match(clave);
-        return c || new Response('{"items":[]}', { status: 503, headers: { 'Content-Type': 'application/json' } });
+        if (!c) return new Response('{}', { status: 503, headers: { 'Content-Type': 'application/json' } });
+        return new Response(await c.blob(), { headers: { 'Content-Type': 'application/json', 'X-Radar-Cache': '1' } });
       }
     })());
     return;

@@ -411,6 +411,38 @@ async function datosPrevios() {
   return null;
 }
 
+// ---------- ofertas ----------
+const OFERTA = /\b(oferta|ofert[oó]n|chollo|rebajad[oa]s?|descuento|cup[oó]n|baja de precio|precio m[ií]nimo|m[ií]nimo hist[oó]rico|black friday|cyber monday|prime day|regalos? estrella|best deals?|deals? of|on sale|save \$|\d+ ?% off|lowest price|gift guide)\b/i;
+const PRECIO = /(\d[\d.,]* ?€|€ ?\d|\$ ?\d[\d.,]*(?! ?(m|b|t|million|billion|millones)))/i;
+function esOferta(n) {
+  if (!OFERTA.test(n.titulo)) return false;
+  return PRECIO.test(n.titulo) || PRECIO.test(n.texto) || /amazon|aliexpress|mediamarkt|pccomponentes|best buy|walmart|navidad|prime|deal/i.test(`${n.titulo} ${n.texto}`);
+}
+
+// ---------- imágenes ----------
+// Algunos RSS llegan sin foto: se toma la og:image de la página. Máximo 30 por corrida.
+async function completarImagenes(notas, previos) {
+  if (ENV.FIXTURES) return;
+  const faltan = [];
+  for (const n of notas) {
+    if (n.imagen) continue;
+    const p = previos.get(n.id);
+    if (p?.imagen) n.imagen = p.imagen; else if (!p?.sinImagen) faltan.push(n); else n.sinImagen = true;
+  }
+  const lista = faltan.slice(0, 30);
+  let halladas = 0;
+  for (let i = 0; i < lista.length; i += 6) {
+    await Promise.allSettled(lista.slice(i, i + 6).map(async (n) => {
+      try {
+        const m = metas(await traer(n.url, { timeout: 9000 }));
+        const u = m['og:image'] || m['twitter:image'];
+        if (/^https:\/\//.test(u || '') && !/logo|default|placeholder/i.test(u)) { n.imagen = u; halladas++; } else n.sinImagen = true;
+      } catch { n.sinImagen = true; }
+    }));
+  }
+  if (lista.length) log(`Imágenes completadas: ${halladas}/${lista.length}`);
+}
+
 // ---------- principal ----------
 async function main() {
   const hoy = fechaLima();
@@ -431,6 +463,11 @@ async function main() {
   });
   log(`Feeds OK: ${estados.filter((e) => e.ok).length}/${fuentes.length} · notas: ${todas.length}`);
 
+  // Las ofertas de tienda que los medios mezclan con sus noticias no entran
+  const conOfertas = todas.length;
+  todas = todas.filter((n) => !esOferta(n));
+  if (conOfertas > todas.length) log(`Ofertas descartadas: ${conOfertas - todas.length}`);
+
   // 2. Deduplicar
   const vistosUrl = new Set(), vistosTit = new Set();
   todas = todas.sort((a, b) => b.fecha.localeCompare(a.fecha)).filter((n) => {
@@ -438,6 +475,8 @@ async function main() {
     if (vistosUrl.has(n.id) || vistosTit.has(t)) return false;
     vistosUrl.add(n.id); vistosTit.add(t); return true;
   });
+
+  await completarImagenes(todas, previos);
 
   // 3. Español: limpiar. Inglés: reutilizar caché o traducir.
   const listas = [], pendientes = [];
@@ -489,7 +528,7 @@ async function main() {
   log(`Escrito ${SALIDA}: ${items.length} notas (${salida.totales.traducidas} traducidas), efemérides ${efem?.items?.length || 0}, resumen ${resumen.items.length}`);
 }
 
-export { parsearFeed, parsearAcontecimientos, limpiarWiki, textoPlano, hash, metas, enlacesArticulo, normUrl };
+export { parsearFeed, parsearAcontecimientos, limpiarWiki, textoPlano, hash, metas, enlacesArticulo, normUrl, esOferta };
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   main().catch((e) => { console.error(e); process.exit(1); });

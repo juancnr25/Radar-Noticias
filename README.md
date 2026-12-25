@@ -1,6 +1,11 @@
-# 📡 Radar · Ciencia, tecnología e historia
+# Radar
 
-PWA de noticias diarias en español: **Tecnología, Hallazgos, Ciencia, Historia y Lo último**, con **Resumen del día**, **Un día como hoy** (efemérides), **lectura del artículo completo traducido** y **Guardados offline**. Lo que llega en inglés se traduce con Groq.
+Noticias diarias de tecnología, hallazgos, ciencia e historia, completas y en español. Lo que llega en inglés se traduce con Groq.
+
+- **Hoy:** un radar que recorres con el dedo. Cada punto es una noticia: el sector indica la categoría y la distancia al centro, la antigüedad. Debajo están las 5 más importantes, las efemérides y lo recién llegado.
+- **Explorar:** búsqueda y filtros por categoría, fuente, nuevas y sin leer.
+- **Guardados:** noticias con su texto completo sin conexión, y el historial de lo que leíste.
+- **Lector:** traducción, puntos clave, lectura en voz alta, tamaño y tipo de letra, tres fondos. Retoma donde lo dejaste.
 
 El mismo repositorio genera:
 - la **PWA** publicada en GitHub Pages (Android e iPhone), y
@@ -10,7 +15,7 @@ El mismo repositorio genera:
 
 ```
 GitHub Actions (cada 3 h)
-  ├─ lee 21 fuentes (RSS y sitios sin RSS como National Geographic) (scripts/fuentes.json)
+  ├─ lee 20 fuentes (RSS y sitios sin RSS como National Geographic) (scripts/fuentes.json)
   ├─ traduce y resume las notas en inglés con Groq  (reutiliza lo ya traducido)
   ├─ arma el Resumen del día y las efemérides (Wikipedia en español)
   └─ publica data/noticias.json + la app en GitHub Pages
@@ -74,7 +79,7 @@ Guarda `radar.jks` en un lugar seguro. Si lo pierdes, no podrás actualizar el A
 
 ## Leer la noticia completa
 
-1. Abre Radar → **Ajustes** (ícono de controles, arriba a la derecha).
+1. Abre Radar → **Ajustes** (abajo a la derecha).
 2. En **Clave de Groq** pega tu clave `gsk_...` y toca **Probar clave**.
 3. Toca cualquier noticia: verás el texto completo. Si viene en inglés, se traduce por partes mientras lees. El botón **ES / EN** cambia entre traducción y original.
 4. Toca el marcador para **guardar**: se descarga el texto completo y lo lees sin conexión.
@@ -82,7 +87,7 @@ Guarda `radar.jks` en un lugar seguro. Si lo pierdes, no podrás actualizar el A
 | Dónde | ¿Funciona el texto completo? |
 |---|---|
 | **APK Android** | Sí, sin configurar nada más. |
-| **PWA en el navegador** | El navegador bloquea descargar páginas de otros sitios (CORS). Necesitas el proxy gratuito de abajo. Sin él, la PWA muestra el resumen y el enlace. |
+| **PWA en el navegador** | Sí, a través del lector Jina, que recibe la dirección del artículo que abres. Con el proxy de abajo descargas directo. |
 
 Límites: los sitios con muro de pago (algunas notas de National Geographic, MIT Technology Review o Wired) pueden entregar solo el inicio del texto. Groq gratis tiene un tope diario por modelo; si lo agotas, la app pasa sola a `gpt-oss-20b`.
 
@@ -91,9 +96,13 @@ Límites: los sitios con muro de pago (algunas notas de National Geographic, MIT
 1. Crea una cuenta en dash.cloudflare.com → **Workers & Pages → Create → Create Worker**. Ponle de nombre `radar-proxy` y toca **Deploy**.
 2. Toca **Edit code**, borra todo, pega el contenido de `proxy/worker.js` y toca **Deploy**.
 3. En el Worker: **Settings → Variables and Secrets → Add** → tipo *Secret*, nombre `CLAVE`, valor una palabra larga que inventes.
-4. En Radar → Ajustes → **Proxy para la versión web**, pega: `https://radar-proxy.TU-USUARIO.workers.dev/?k=TU_CLAVE`
+4. En Radar → Ajustes → **Proxy propio**, pega: `https://radar-proxy.TU-USUARIO.workers.dev/?k=TU_CLAVE`
 
 La clave evita que otras personas usen tu Worker.
+
+## Teclado (iPad y laptop)
+
+`J` siguiente, `K` anterior, `S` guardar, `L` escuchar, `/` buscar, `R` actualizar, `Esc` cerrar.
 
 ## Ajustes opcionales (*Settings → Secrets and variables → Actions → Variables*)
 
@@ -111,7 +120,7 @@ Edita `scripts/fuentes.json`. Para sitios **sin RSS**, como National Geographic,
 
 ## Cambios en la app
 
-Cada vez que modifiques `index.html`, `app.js` o `styles.css`, sube el número de `CACHE_VERSION` en `sw.js` para que los celulares descarguen la versión nueva. Si agregas archivos o carpetas a la app, añádelos en `scripts/armar-web.sh`: los dos workflows usan esa lista.
+Cada vez que modifiques `index.html`, `app.js` o `styles.css`, sube el número de `CACHE_VERSION` en `sw.js` para que los celulares descarguen la versión nueva. Las carpetas nuevas van dentro de `icons/` o se agregan en `scripts/armar-web.sh`.
 
 ## Problemas comunes
 
@@ -121,18 +130,20 @@ Cada vez que modifiques `index.html`, `app.js` o `styles.css`, sube el número d
 | La página da 404 | Pages no está en *Source: GitHub Actions*, o la primera corrida no terminó. |
 | El workflow programado dejó de correr | GitHub lo pausa tras 60 días sin actividad. El job `mantener-activo` hace un commit vacío a los 45 días para evitarlo. |
 | El APK abre pero sin noticias | La PWA aún no está publicada, o usas dominio propio sin la variable `SITE_URL`. |
-| "Tu navegador bloquea la descarga directa" | Estás en la PWA web sin proxy. Usa el APK o configura el Worker. |
-| "No encontré el texto del artículo" | Muro de pago o página armada con JavaScript. Toca **Ver en …** para abrir la original. |
-| Una fuente sale "✗ falló" | El sitio cambió su RSS o bloquea robots. Cambia la URL en `fuentes.json` o elimínala. |
+| "No permite leer sus artículos desde otras apps" | El sitio usa muro de pago o protección anti-robots. Toca **Leer traducida** para abrirla en el navegador. |
+| No aparece el botón **Escuchar** | El dispositivo no tiene motor de voz, o el APK es anterior a la versión 2. |
+| El APK falla al compilar con "requires NodeJS >=24" | El workflow instala Capacitor 9. Usa el `compilar-apk.yml` de este repositorio, que fija la versión 8. |
+| Una fuente dice "Sin respuesta en la última búsqueda" | El sitio cambió su RSS o bloquea robots. Cambia la URL en `fuentes.json` o elimínala. |
 
 ## Estructura
 
 ```
 index.html · styles.css · app.js · config.js · sw.js · manifest.webmanifest
-icons/                     íconos PWA (incluye apple-touch-icon 180×180 opaco)
-vendor/Readability.js      extractor de texto de Mozilla (licencia Apache 2.0)
+icons/                     íconos de la app (incluye apple-touch-icon 180×180 opaco)
+icons/fuentes/             letras Barlow, Literata y B612 Mono (licencia OFL)
+icons/lib/Readability.js   extractor de texto de Mozilla (licencia Apache 2.0)
 apk/assets/                logo para generar íconos y splash del APK
-apk/capacitor.plantilla.json  configuración del APK (activa CapacitorHttp)
+apk/capacitor.plantilla.json  configuración del APK
 proxy/worker.js            proxy opcional de Cloudflare para la PWA web
 scripts/actualizar.mjs     recolector + traducción + resumen + efemérides
 scripts/armar-web.sh       lista de archivos que se publican

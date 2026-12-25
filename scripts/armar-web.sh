@@ -6,7 +6,7 @@ set -euo pipefail
 DEST="${1:?Indica la carpeta destino}"
 mkdir -p "$DEST"
 ARCHIVOS="index.html styles.css app.js config.js sw.js manifest.webmanifest"
-CARPETAS="icons vendor"
+CARPETAS="icons"
 for f in $ARCHIVOS; do cp "$f" "$DEST/"; done
 for d in $CARPETAS; do cp -r "$d" "$DEST/"; done
 echo "App web copiada en $DEST"

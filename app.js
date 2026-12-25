@@ -1,11 +1,14 @@
-/* Radar · PWA de noticias de ciencia, tecnología e historia (vanilla JS, offline-first) */
+/* Radar 2.0 · noticias de ciencia, tecnología e historia (JavaScript puro, funciona sin conexión)
+   Partes: repositorio, estado, datos, texto completo y traducción, radar, vistas, lector, voz, ajustes, eventos. */
 (() => {
   'use strict';
 
   const CONFIG = window.RADAR_CONFIG || {};
   const DATA_URL = CONFIG.dataUrl || 'data/noticias.json';
   const NATIVO = !!(window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform());
+  const PLUGINS = () => (NATIVO && window.Capacitor.Plugins) || {};
   const CATEGORIAS = { tecnologia: 'Tecnología', hallazgos: 'Hallazgos', ciencia: 'Ciencia', historia: 'Historia' };
+  const ORDEN_CAT = Object.keys(CATEGORIAS);
   const REFRESCO_AUTO_MS = 30 * 60 * 1000;
   const GROQ_URL = 'https://api.groq.com/openai/v1/chat/completions';
   const MODELOS = [
@@ -13,21 +16,23 @@
     ['openai/gpt-oss-20b', 'GPT-OSS 20B (más rápido)'],
     ['qwen/qwen3-32b', 'Qwen3 32B'],
   ];
-  const MAX_ARTICULOS = 80;
+  const MAX_ARTICULOS = 150;
+  const MAX_HISTORIAL = 400;
   const TIPOS_TEXTO = new Set(['p', 'h', 'li', 'q', 'cap']);
 
-  // ---------- repositorio IndexedDB ----------
+  // ================= REPOSITORIO (IndexedDB) =================
   const Repo = (() => {
     let dbp;
     const abrir = () => dbp || (dbp = new Promise((ok, mal) => {
-      const r = indexedDB.open('radar', 2);
+      const r = indexedDB.open('radar', 3);
       r.onupgradeneeded = () => {
         const db = r.result;
         if (!db.objectStoreNames.contains('kv')) db.createObjectStore('kv');
-        if (!db.objectStoreNames.contains('guardados')) db.createObjectStore('guardados', { keyPath: 'id' });
-        if (!db.objectStoreNames.contains('articulos')) db.createObjectStore('articulos', { keyPath: 'id' });
+        for (const s of ['guardados', 'articulos', 'historial']) {
+          if (!db.objectStoreNames.contains(s)) db.createObjectStore(s, { keyPath: 'id' });
+        }
       };
-      r.onsuccess = () => ok(r.result);
+      r.onsuccess = () => { r.result.onversionchange = () => r.result.close(); ok(r.result); };
       r.onerror = () => mal(r.error);
     }));
     const tx = async (store, modo, fn) => {
@@ -43,34 +48,54 @@
       get: (k) => tx('kv', 'readonly', (s) => s.get(k)).catch(() => undefined),
       set: (k, v) => tx('kv', 'readwrite', (s) => s.put(v, k)).catch(() => {}),
       guardados: () => tx('guardados', 'readonly', (s) => s.getAll()).catch(() => []),
-      guardar: (n) => tx('guardados', 'readwrite', (s) => s.put({ ...n, guardadoEn: Date.now() })),
+      guardar: (n) => tx('guardados', 'readwrite', (s) => s.put(n)),
       quitar: (id) => tx('guardados', 'readwrite', (s) => s.delete(id)),
       articulo: (id) => tx('articulos', 'readonly', (s) => s.get(id)).catch(() => undefined),
-      guardarArticulo: (a) => tx('articulos', 'readwrite', (s) => s.put({ ...a, usado: Date.now() })).catch(() => {}),
+      guardarArticulo: (a) => tx('articulos', 'readwrite', (s) => s.put({ ...a, usado: Date.now() })).then(() => { estado.descargados.add(a.id); }).catch(() => {}),
       articulos: () => tx('articulos', 'readonly', (s) => s.getAll()).catch(() => []),
-      borrarArticulo: (id) => tx('articulos', 'readwrite', (s) => s.delete(id)).catch(() => {}),
+      idsArticulos: () => tx('articulos', 'readonly', (s) => s.getAllKeys()).catch(() => []),
+      borrarArticulo: (id) => tx('articulos', 'readwrite', (s) => s.delete(id)).then(() => { estado.descargados.delete(id); }).catch(() => {}),
+      historial: () => tx('historial', 'readonly', (s) => s.getAll()).catch(() => []),
+      anotar: (h) => tx('historial', 'readwrite', (s) => s.put(h)).catch(() => {}),
+      olvidar: (id) => tx('historial', 'readwrite', (s) => s.delete(id)).catch(() => {}),
+      vaciarHistorial: () => tx('historial', 'readwrite', (s) => s.clear()).catch(() => {}),
     };
   })();
 
-  // ---------- estado ----------
+  // ================= ESTADO =================
   const estado = {
     datos: null,
     desdeCache: false,
     vista: 'hoy',
     guardados: new Map(),
-    ajustes: { vibrar: true, escala: 1, groqKey: '', modelo: 'openai/gpt-oss-120b', autoTraducir: true, proxy: '' },
+    historial: new Map(),   // id -> { ...nota, leidoEn, abierta, bloque, avance }
+    descargados: new Set(), // ids con texto completo en el dispositivo
+    lecturaFuentes: {},
+    ajustes: {
+      vibrar: true, escala: 1, letra: 'serif', tema: 'noche', velocidad: 1,
+      groqKey: '', modelo: 'openai/gpt-oss-120b', autoTraducir: true, proxy: '', ocultas: [],
+    },
+    filtro: { cat: '', q: '', sinLeer: false, fuente: '' },
+    tabGuardados: 'guardadas',
     ultimaVisita: 0,
     ultimaDescarga: 0,
     cargando: false,
+    cola: [],               // ids de la lista desde la que abriste el lector
+    paquete: null,          // descarga para leer sin conexión en curso
   };
-  const lector = { nota: null, art: null, modo: 'es', estado: '', error: null };
-  const enCurso = new Map(); // id -> promesa de carga/traducción
+  const lector = { nota: null, art: null, modo: 'es', estado: '', error: null, puntos: false };
+  const enCurso = new Map(); // id -> promesa de carga o traducción
 
-  // ---------- utilidades ----------
+  // ================= UTILIDADES =================
   const $ = (s, r = document) => r.querySelector(s);
+  const $$ = (s, r = document) => [...r.querySelectorAll(s)];
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const urlSegura = (u) => (/^https?:\/\//i.test(u || '') ? u : '#');
   const dormir = (ms) => new Promise((r) => setTimeout(r, ms));
+  const plano = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  const ancho = window.matchMedia('(min-width: 1000px)');
+  const calma = window.matchMedia('(prefers-reduced-motion: reduce)');
+  const plural = (n, uno, varios) => `${n} ${n === 1 ? uno : varios}`;
 
   function haceCuanto(iso) {
     const t = Date.parse(iso);
@@ -86,10 +111,19 @@
     return new Date(t).toLocaleDateString('es-PE', { day: 'numeric', month: 'short' });
   }
   const horaCorta = (iso) => new Date(iso).toLocaleTimeString('es-PE', { hour: '2-digit', minute: '2-digit', hour12: false });
+  const mayus = (s) => s.charAt(0).toUpperCase() + s.slice(1);
   function fechaLarga(ymd) {
     const [y, m, d] = (ymd || '').split('-').map(Number);
     if (!y) return '';
     return new Date(y, m - 1, d).toLocaleDateString('es-PE', { weekday: 'long', day: 'numeric', month: 'long' });
+  }
+  function nombreDia(iso) {
+    const f = new Date(iso); f.setHours(0, 0, 0, 0);
+    const hoy = new Date(); hoy.setHours(0, 0, 0, 0);
+    const dif = Math.round((hoy - f) / 86400e3);
+    if (dif <= 0) return 'Hoy';
+    if (dif === 1) return 'Ayer';
+    return mayus(f.toLocaleDateString('es-PE', { weekday: 'long', day: 'numeric', month: dif > 6 ? 'long' : undefined }));
   }
 
   function tic(ms = 8) {
@@ -97,45 +131,81 @@
   }
 
   let toastT;
-  function toast(msg, accion) {
+  function toast(msg, accion, etiqueta) {
     const el = $('#toast');
-    el.innerHTML = esc(msg);
-    el.onclick = accion || null;
+    el.innerHTML = `<span>${esc(msg)}</span>${accion ? `<button>${esc(etiqueta || 'Actualizar')}</button>` : ''}`;
+    if (accion) $('button', el).onclick = () => { el.classList.remove('visible'); accion(); };
     el.classList.add('visible');
     clearTimeout(toastT);
-    toastT = setTimeout(() => el.classList.remove('visible'), accion ? 7000 : 2600);
+    toastT = setTimeout(() => el.classList.remove('visible'), accion ? 6000 : 2800);
   }
 
-  const porId = () => new Map((estado.datos?.items || []).map((n) => [n.id, n]));
-  const buscarNota = (id) => porId().get(id) || estado.guardados.get(id);
-  const esIngles = (n) => n && (n.idiomaOriginal === 'en' || n.traducido);
+  const I = {
+    refrescar: '<path d="M20 12a8 8 0 1 1-2.3-5.7M20 3.8v4.7h-4.7"/>',
+    atras: '<path d="m15 5-7 7 7 7"/>',
+    compartir: '<path d="M12 3.5V15M7.5 8 12 3.5 16.5 8M5 13.5V20h14v-6.5"/>',
+    guardar: '<path d="M6.5 3.5h11v17L12 16.6l-5.5 3.9z"/>',
+    play: '<path d="M8 5.5v13l10.5-6.5z" class="lleno"/>',
+    pausa: '<path d="M8 5.5v13M16 5.5v13" stroke-width="3"/>',
+    cerrar: '<path d="m6 6 12 12M18 6 6 18"/>',
+    antes: '<path d="M7 6v12M18 6l-8 6 8 6z"/>',
+    despues: '<path d="M17 6v12M6 6l8 6-8 6z"/>',
+    escuchar: '<path d="M4 14.5V12a8 8 0 0 1 16 0v2.5"/><rect x="3.5" y="13.5" width="4" height="6" rx="1.5"/><rect x="16.5" y="13.5" width="4" height="6" rx="1.5"/>',
+    puntos: '<path d="M9.5 6.5H20M9.5 12H20M9.5 17.5H20"/><circle cx="5" cy="6.5" r="1.2" class="lleno"/><circle cx="5" cy="12" r="1.2" class="lleno"/><circle cx="5" cy="17.5" r="1.2" class="lleno"/>',
+    bajar: '<path d="M12 4v11M7.5 10.5 12 15l4.5-4.5M5 19.5h14"/>',
+    listo: '<path d="m5 12.5 4.5 4.5L19 7.5"/>',
+    fuera: '<path d="M10 5H5v14h14v-5M14 4.5h5.5V10M19 5l-8.5 8.5"/>',
+    buscar: '<circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/>',
+    ojo: '<path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.6"/>',
+    filtro: '<path d="M4 6.5h16M7 12h10M10 17.5h4"/>',
+  };
+  const icono = (k, clase = '') => `<svg viewBox="0 0 24 24" aria-hidden="true"${clase ? ` class="${clase}"` : ''}>${I[k]}</svg>`;
 
-  // ---------- datos ----------
+  const visibles = () => {
+    const ocultas = estado.ajustes.ocultas || [];
+    const items = estado.datos?.items || [];
+    return ocultas.length ? items.filter((n) => !ocultas.includes(n.fuente)) : items;
+  };
+  const buscarNota = (id) => (estado.datos?.items || []).find((n) => n.id === id) || estado.guardados.get(id) || estado.historial.get(id);
+  const esIngles = (n) => n && (n.idiomaOriginal === 'en' || n.traducido);
+  const leida = (id) => estado.historial.has(id);
+  const esNueva = (n) => !!estado.ultimaVisita && Date.parse(n.fecha) > estado.ultimaVisita && !leida(n.id);
+
+  // ================= DATOS =================
   async function descargar({ silencioso = false } = {}) {
     if (estado.cargando) return;
     estado.cargando = true;
-    $('#btnRefrescar').classList.add('girando');
+    marcarCarga(true);
     try {
       const sep = DATA_URL.includes('?') ? '&' : '?';
       const r = await fetch(`${DATA_URL}${sep}t=${Date.now()}`, { cache: 'no-store' });
       if (!r.ok) throw new Error('HTTP ' + r.status);
-      const datos = await r.json();
+      const datos = await r.json(), deCache = r.headers.get('X-Radar-Cache') === '1';
       if (!datos || !Array.isArray(datos.items)) throw new Error('Formato inválido');
-      const antes = estado.datos?.generado;
+      const antes = estado.datos;
+      const previos = new Set((antes?.items || []).map((n) => n.id));
       estado.datos = datos;
-      estado.desdeCache = false;
-      estado.ultimaDescarga = Date.now();
+      estado.desdeCache = deCache;
+      if (!deCache) estado.ultimaDescarga = Date.now();
       await Repo.set('datos', datos);
-      render();
-      if (!silencioso) toast(antes && antes === datos.generado ? 'Ya tienes lo más reciente' : `${datos.items.length} noticias actualizadas`);
+      if (!antes || antes.generado !== datos.generado || estado.vista === 'hoy') render({ conservar: true });
+      if (!silencioso) {
+        const nuevas = datos.items.filter((n) => !previos.has(n.id)).length;
+        toast(deCache ? 'Sin conexión. Sigues con las noticias guardadas.' : antes && !nuevas ? 'Ya tienes lo más reciente' : `${plural(antes ? nuevas : datos.items.length, 'noticia nueva', 'noticias nuevas')}`);
+      }
     } catch (e) {
       estado.desdeCache = !!estado.datos;
-      render();
-      if (!silencioso || !estado.datos) toast(estado.datos ? 'Sin conexión: mostrando lo último guardado' : 'No se pudieron cargar las noticias');
+      render({ conservar: true });
+      if (!silencioso) toast(estado.datos ? 'Sin conexión. Sigues con las noticias guardadas.' : 'No se pudieron cargar las noticias');
     } finally {
       estado.cargando = false;
-      $('#btnRefrescar').classList.remove('girando');
+      marcarCarga(false);
     }
+  }
+
+  function marcarCarga(si) {
+    $$('[data-accion="refrescar"]').forEach((b) => b.classList.toggle('girando', si));
+    if (Alcance.vivo) Alcance.barrer(si);
   }
 
   // ================= TEXTO COMPLETO =================
@@ -461,6 +531,9 @@ Responde SOLO con JSON: {"t":["...", "..."]}`;
           throw e;
         }
         registrarResultado(n.fuente, true);
+        // la firma repetida como primer párrafo no aporta
+        const i0 = ex.bloques.findIndex((b) => b.t === 'p');
+        if (i0 >= 0 && /^(by|por|written by|escrito por)\s\S.{2,60}$/i.test(ex.bloques[i0].x) && !/[.;]$/.test(ex.bloques[i0].x)) { if (!ex.autor) ex.autor = ex.bloques[i0].x; ex.bloques.splice(i0, 1); }
         art = { id: n.id, url: n.url, idioma: esIngles(n) ? 'en' : 'es', bloques: ex.bloques, palabras: ex.palabras, autor: ex.autor, tr: {}, descargado: Date.now() };
         await Repo.guardarArticulo(art);
       }
@@ -481,300 +554,35 @@ Responde SOLO con JSON: {"t":["...", "..."]}`;
     for (const a of libres.slice(0, todos.length - MAX_ARTICULOS)) await Repo.borrarArticulo(a.id);
   }
 
-  // ================= RENDER PRINCIPAL =================
-  function renderEstado() {
-    const d = estado.datos;
-    const el = $('#estado');
-    if (!d) { el.textContent = estado.cargando ? 'Sintonizando…' : 'Sin datos'; return; }
-    const offline = estado.desdeCache || !navigator.onLine;
-    el.textContent = `${offline ? 'OFFLINE · ' : ''}ACT ${horaCorta(d.generado)} · ${d.items.length} NOTAS`;
-  }
-
-  function renderBanner() {
-    const b = $('#banner');
-    const avisos = [...(estado.datos?.avisos || [])];
-    if (estado.desdeCache && estado.datos) avisos.unshift(`Sin conexión. Mostrando datos de ${haceCuanto(estado.datos.generado)}.`);
-    b.hidden = !avisos.length;
-    b.innerHTML = avisos.map(esc).join('<br>');
-  }
-
-  function metaHtml(n) {
-    return `<div class="meta"><span class="cat cat-${esc(n.categoria)}">${esc(CATEGORIAS[n.categoria] || n.categoria)}</span>` +
-      `<span>${esc(n.fuente)}</span><span>${esc(haceCuanto(n.fecha))}</span>` +
-      (n.traducido ? '<span class="trad" title="Traducido del inglés">EN→ES</span>' : '') + '</div>';
-  }
-
-  function tarjeta(n, destacada = false) {
-    const nueva = estado.ultimaVisita && Date.parse(n.fecha) > estado.ultimaVisita;
-    const img = n.imagen ? `<div class="img"><img src="${esc(urlSegura(n.imagen))}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="this.parentNode.parentNode.classList.add('sin-img');this.parentNode.remove()"></div>` : '';
-    return `<article class="nota${destacada ? ' destacada' : ''}${n.imagen ? '' : ' sin-img'}" data-id="${esc(n.id)}">
-      ${nueva ? '<span class="nueva" title="Nueva desde tu última visita"></span>' : ''}
-      <div class="cuerpo">${destacada ? '<div style="height:12px"></div>' : ''}${metaHtml(n)}<h3>${esc(n.titulo)}</h3>${n.resumen ? `<p>${esc(n.resumen)}</p>` : ''}</div>
-      ${img}</article>`;
-  }
-
-  const esqueleto = () => '<div class="lista" style="margin-top:18px">' + '<div class="esq"></div>'.repeat(5) + '</div>';
-  const vacio = (icono, txt) => `<div class="vacio"><div class="grande">${icono}</div><p>${esc(txt)}</p></div>`;
-
-  function vistaHoy() {
-    const d = estado.datos;
-    if (!d) return esqueleto();
-    const mapa = porId();
-    let html = '';
-    const res = (d.resumenDia?.items || []).map((r) => ({ ...r, n: mapa.get(r.id) })).filter((r) => r.n);
-    if (res.length) {
-      html += `<section class="seccion"><h2 class="rotulo">Resumen del día <small>${esc(fechaLarga(d.resumenDia.fecha || d.fecha))}</small></h2><ol class="resumen">` +
-        res.map((r, i) => `<li data-id="${esc(r.n.id)}"><span class="num">${String(i + 1).padStart(2, '0')}</span><div>` +
-          `<h3>${esc(r.n.titulo)}</h3>${r.porque ? `<p class="porque">${esc(r.porque)}</p>` : ''}${metaHtml(r.n)}</div></li>`).join('') +
-        '</ol></section>';
+  // Baja el texto completo (y la traducción) de varias notas para leerlas sin conexión
+  async function descargarPaquete(notas, clave) {
+    if (estado.paquete) return;
+    const faltan = notas.filter((n) => !estado.descargados.has(n.id));
+    if (!faltan.length) { toast('Ya están en tu dispositivo'); return; }
+    estado.paquete = { clave, hechas: 0, total: faltan.length };
+    pintarPaquete();
+    const fallidas = [];
+    for (const n of faltan) {
+      try {
+        precargarImagen(n.imagen);
+        await cargarArticulo(n, { traducirAhora: !!estado.ajustes.groqKey });
+      } catch { fallidas.push(n.fuente); }
+      estado.paquete.hechas++;
+      pintarPaquete();
     }
-    const ef = d.efemerides;
-    if (ef?.items?.length) {
-      html += `<section class="seccion"><h2 class="rotulo">Un día como hoy <small>${esc(fechaLarga(ef.fecha))}</small></h2><ul class="efem">` +
-        ef.items.map((e) => `<li><span class="anio">${esc(e.anio)}</span><p>${esc(e.texto)}</p></li>`).join('') + '</ul>' +
-        (ef.fuente ? `<a class="enlace-sutil" href="${esc(urlSegura(ef.fuente))}" target="_blank" rel="noopener">Ver más en Wikipedia →</a>` : '') + '</section>';
-    }
-    const ultimas = d.items.slice(0, 6);
-    if (ultimas.length) {
-      html += `<section class="seccion"><h2 class="rotulo">Recién llegadas <small>${d.items.length} en total</small></h2><div class="lista">` +
-        ultimas.map((n, i) => tarjeta(n, i === 0)).join('') + '</div>' +
-        '<button class="boton ver-todas" data-ir="ultimo">Ver todas las noticias →</button></section>';
-    }
-    return html || vacio('📡', 'Aún no hay noticias. Ejecuta el workflow "Actualizar noticias" en GitHub.');
+    const listas = faltan.length - fallidas.length;
+    estado.paquete = null;
+    render({ conservar: true });
+    toast(fallidas.length
+      ? `${listas} de ${faltan.length} listas. No permiten descarga: ${[...new Set(fallidas)].join(', ')}`
+      : `${plural(listas, 'noticia lista', 'noticias listas')} para leer sin conexión`);
   }
-
-  function vistaLista(cat) {
-    const d = estado.datos;
-    if (!d) return esqueleto();
-    const items = cat ? d.items.filter((n) => n.categoria === cat) : d.items;
-    const nombre = cat ? CATEGORIAS[cat] : 'Lo último';
-    const nuevas = estado.ultimaVisita ? items.filter((n) => Date.parse(n.fecha) > estado.ultimaVisita).length : 0;
-    let html = `<h2 class="titulo-vista">${esc(nombre)}</h2><p class="sub-vista mono">${items.length} notas${nuevas ? ` · ${nuevas} nuevas` : ''}</p>`;
-    if (!items.length) return html + vacio('🛰️', 'No hay notas en esta sección por ahora.');
-    return html + '<div class="lista">' + items.map((n, i) => tarjeta(n, i === 0)).join('') + '</div>';
+  function pintarPaquete() {
+    const p = estado.paquete;
+    if (!p) return;
+    const b = $(`[data-accion="${p.clave}"]`);
+    if (b) { b.disabled = true; $('span', b).textContent = `Descargando ${Math.min(p.hechas + 1, p.total)} de ${p.total}`; }
   }
-
-  function vistaGuardados() {
-    const items = [...estado.guardados.values()].sort((a, b) => (b.guardadoEn || 0) - (a.guardadoEn || 0));
-    let html = `<h2 class="titulo-vista">Guardados</h2><p class="sub-vista mono">${items.length} notas · texto completo sin conexión</p>`;
-    if (!items.length) return html + vacio('☆', 'Abre una noticia y toca el marcador para guardarla con su texto completo y leerla sin internet.');
-    return html + '<div class="lista">' + items.map((n) => tarjeta(n)).join('') + '</div>';
-  }
-
-  function render() {
-    renderEstado();
-    renderBanner();
-    const v = estado.vista;
-    $('#vista').innerHTML = v === 'hoy' ? vistaHoy() : v === 'guardados' ? vistaGuardados() : vistaLista(v === 'ultimo' ? null : v);
-    $('#numGuardados').textContent = estado.guardados.size || '';
-    document.querySelectorAll('#tabs button').forEach((b) => b.classList.toggle('activa', b.dataset.vista === v));
-  }
-
-  function irA(vista) {
-    estado.vista = vista;
-    render();
-    window.scrollTo({ top: 0 });
-    const tab = document.querySelector(`#tabs button[data-vista="${vista}"]`);
-    tab && tab.scrollIntoView({ inline: 'center', block: 'nearest', behavior: 'smooth' });
-    Repo.set('vista', vista);
-  }
-
-  // ================= CAPAS (lector y hoja) con botón atrás =================
-  const capas = [];
-  let ignorarPop = false;
-  function abrirCapa(nombre) {
-    $('#' + nombre).hidden = false;
-    document.body.style.overflow = 'hidden';
-    if (!capas.includes(nombre)) { capas.push(nombre); history.pushState({ capa: nombre }, ''); }
-  }
-  function ocultarCapa(nombre) {
-    $('#' + nombre).hidden = true;
-    const i = capas.indexOf(nombre);
-    if (i >= 0) capas.splice(i, 1);
-    if (!capas.length) document.body.style.overflow = '';
-    if (nombre === 'hoja') alCerrarHoja();
-    if (nombre === 'lector') { lector.nota = null; lector.art = null; }
-  }
-  function cerrarCapa(nombre = capas[capas.length - 1]) {
-    if (!nombre || !capas.includes(nombre)) return;
-    ocultarCapa(nombre);
-    ignorarPop = true;
-    history.back();
-  }
-  window.addEventListener('popstate', () => {
-    if (ignorarPop) { ignorarPop = false; return; }
-    const top = capas[capas.length - 1];
-    if (top) ocultarCapa(top);
-  });
-
-  // ================= LECTOR =================
-  const esLectorDe = (id) => lector.nota && lector.nota.id === id && !$('#lector').hidden;
-  function lectorEstado(txt) { lector.estado = txt; const el = $('#lectorEstado'); if (el) el.textContent = txt; }
-
-  const ICONO_GUARDAR = (lleno) => `<svg viewBox="0 0 24 24"><path d="M6 3h12v18l-6-4-6 4z" fill="${lleno ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>`;
-
-  function abrirLector(id) {
-    const n = buscarNota(id);
-    if (!n) return;
-    lector.nota = n; lector.art = null; lector.error = null; lector.modo = 'es'; lector.estado = '';
-    abrirCapa('lector');
-    $('#lector').scrollTop = 0;
-    cargarEnLector();
-  }
-
-  function cargarEnLector(forzar = false) {
-    const n = lector.nota;
-    if (!n) return;
-    lector.error = null;
-    pintarLector();
-    cargarArticulo(n, { forzar })
-      .then((art) => { if (esLectorDe(n.id)) { lector.art = art; pintarLector(); } })
-      .catch((e) => {
-        if (!esLectorDe(n.id)) return;
-        if (lector.art) toast(e.message); else lector.error = e;
-        pintarLector();
-      });
-  }
-
-  function textoBloque(art, b, i) {
-    if (lector.modo === 'es' && art.idioma === 'en') return art.tr?.[i] ?? b.x;
-    return b.x;
-  }
-
-  function htmlBloque(art, b, i) {
-    if (b.t === 'img') return `<figure class="lec-fig"><img src="${esc(urlSegura(b.src))}" alt="${esc(b.alt)}" loading="lazy" referrerpolicy="no-referrer" onerror="this.parentNode.remove()"></figure>`;
-    const pendiente = lector.modo === 'es' && art.idioma === 'en' && art.tr?.[i] == null ? ' pendiente' : '';
-    const t = esc(textoBloque(art, b, i));
-    const tag = { h: 'h2', p: 'p', li: 'li', q: 'blockquote', cap: 'figcaption' }[b.t] || 'p';
-    return `<${tag} class="lec-${b.t}${pendiente}" data-i="${i}">${t}</${tag}>`;
-  }
-
-  function pintarLector() {
-    const n = lector.nota;
-    if (!n) return;
-    const art = lector.art;
-    const guardada = estado.guardados.has(n.id);
-    const ingles = art ? art.idioma === 'en' : esIngles(n);
-    const completo = art && !necesitaTraduccion(art);
-    let estadoTxt = lector.estado;
-    if (art && !enCurso.has(n.id)) {
-      estadoTxt = ingles
-        ? (lector.modo === 'en' ? 'Original en inglés' : completo ? `Traducido · ${art.palabras} palabras` : 'Traducción pendiente')
-        : `${art.palabras} palabras · ${Math.max(1, Math.round(art.palabras / 220))} min`;
-    }
-    if (lector.error) estadoTxt = lector.error.tipo === 'bloqueo' ? 'Solo resumen · sitio protegido' : 'Sin texto completo';
-
-    let cuerpo = '';
-    if (art) {
-      let lista = false;
-      for (let i = 0; i < art.bloques.length; i++) {
-        const b = art.bloques[i];
-        if (b.t === 'li' && !lista) { cuerpo += '<ul class="lec-ul">'; lista = true; }
-        if (b.t !== 'li' && lista) { cuerpo += '</ul>'; lista = false; }
-        cuerpo += htmlBloque(art, b, i);
-      }
-      if (lista) cuerpo += '</ul>';
-      if (ingles && necesitaTraduccion(art) && !estado.ajustes.groqKey) {
-        cuerpo = avisoClave() + cuerpo;
-      } else if (ingles && necesitaTraduccion(art) && !enCurso.has(n.id) && lector.modo === 'es') {
-        cuerpo = `<div class="lec-aviso"><p>Una parte del texto sigue en inglés.</p><button class="boton primario" data-lector="traducir">Traducir ahora</button></div>` + cuerpo;
-      }
-    } else if (lector.error) {
-      cuerpo = avisoError(lector.error) + resumenPrevio(n);
-    } else {
-      cuerpo = resumenPrevio(n) + '<div class="lec-cargando"><div class="esq-linea"></div><div class="esq-linea"></div><div class="esq-linea corta"></div></div>';
-    }
-
-    $('#lector').innerHTML = `
-      <header class="lec-barra">
-        <button class="icono" data-lector="cerrar" aria-label="Volver"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
-        <span id="lectorEstado" class="lec-estado mono">${esc(estadoTxt)}</span>
-        ${ingles && art ? `<button class="chip-idioma mono" data-lector="idioma" aria-label="Cambiar idioma">${lector.modo === 'es' ? 'ES' : 'EN'}</button>` : ''}
-        <button class="icono${guardada ? ' activo' : ''}" data-guardar="${esc(n.id)}" aria-label="${guardada ? 'Quitar de guardados' : 'Guardar'}">${ICONO_GUARDAR(guardada)}</button>
-        <button class="icono" data-compartir="${esc(n.id)}" aria-label="Compartir"><svg viewBox="0 0 24 24"><path d="M12 3v12M7 8l5-5 5 5M5 14v6h14v-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
-      </header>
-      <article class="lec">
-        ${n.imagen && !(art && art.bloques.slice(0, 3).some((b) => b.t === 'img')) ? `<img class="lec-hero" src="${esc(urlSegura(n.imagen))}" alt="" referrerpolicy="no-referrer" onerror="this.remove()">` : ''}
-        <div class="lec-texto">
-          ${metaHtml(n)}
-          <h1 class="lec-titulo">${esc(lector.modo === 'en' && n.tituloOriginal ? n.tituloOriginal : n.titulo)}</h1>
-          ${art?.autor ? `<p class="lec-autor mono">${esc(art.autor)}</p>` : ''}
-          ${cuerpo}
-          <footer class="lec-pie">
-            <p>Fuente: <strong>${esc(n.fuente)}</strong>${ingles ? ' · traducción automática con IA para lectura personal' : ''}.</p>
-            <a class="boton" href="${esc(urlSegura(n.url))}" target="_blank" rel="noopener">Ver en ${esc(n.fuente)} ↗</a>
-          </footer>
-        </div>
-      </article>`;
-  }
-
-  function resumenPrevio(n) {
-    return n.resumen ? `<p class="lec-resumen">${esc(n.resumen)}</p>` : '';
-  }
-
-  function avisoClave() {
-    return `<div class="lec-aviso"><p><strong>Este artículo está en inglés.</strong> Para traducir el texto completo, agrega tu clave de Groq en Ajustes. Se guarda solo en este dispositivo.</p>
-      <button class="boton primario" data-lector="ajustes">Agregar clave</button></div>`;
-  }
-
-  function avisoError(e) {
-    if (e.tipo === 'sinclave' || e.tipo === 'clave') return avisoClave();
-    if (e.tipo === 'bloqueo' && lector.nota) {
-      const n = lector.nota;
-      const ingles = esIngles(n);
-      return `<div class="lec-aviso"><p><strong>${esc(n.fuente)} no deja que las apps lean sus artículos.</strong> Usa una protección anti-robots o un muro de pago. Puedes leerlo completo en tu navegador${ingles ? ', ya traducido al español por Google' : ''}.</p>
-        <div class="lec-botones">
-          <a class="boton primario" href="${esc(urlSegura(ingles ? urlTraducida(n.url) : n.url))}" target="_blank" rel="noopener">${ingles ? 'Leer traducido en el navegador' : 'Abrir en el navegador'}</a>
-          <button class="boton" data-lector="forzar">Intentar de nuevo</button>
-        </div>
-        ${e.detalle ? `<p class="lec-detalle mono">Detalle: ${esc(e.detalle)}</p>` : ''}</div>`;
-    }
-    return `<div class="lec-aviso"><p><strong>No pude cargar el texto completo.</strong> ${esc(e.message || '')}</p>
-      ${e.detalle ? `<p class="lec-detalle mono">Detalle: ${esc(e.detalle)}</p>` : ''}
-      <button class="boton" data-lector="reintentar">Reintentar</button></div>`;
-  }
-
-  function pintarTraducciones(art, indices) {
-    if (lector.modo !== 'es') return;
-    const raiz = $('#lector');
-    for (const i of indices) {
-      const el = raiz.querySelector(`[data-i="${i}"]`);
-      if (el && art.tr[i] != null) { el.textContent = art.tr[i]; el.classList.remove('pendiente'); }
-    }
-  }
-
-  function iniciarTraduccion() {
-    const n = lector.nota, art = lector.art;
-    if (!n || !art || !necesitaTraduccion(art)) return;
-    if (!estado.ajustes.groqKey) { abrirAjustes(); return; }
-    lector.modo = 'es';
-    cargarArticulo(n, { traducirAhora: true })
-      .then(() => { if (esLectorDe(n.id)) pintarLector(); })
-      .catch((e) => { if (esLectorDe(n.id)) { toast(e.message); pintarLector(); } });
-    pintarLector();
-  }
-
-  // ================= GUARDAR Y COMPARTIR =================
-  async function alternarGuardado(id) {
-    if (estado.guardados.has(id)) {
-      await Repo.quitar(id);
-      estado.guardados.delete(id);
-      toast('Quitada de guardados');
-    } else {
-      const n = buscarNota(id);
-      if (!n) return;
-      await Repo.guardar(n);
-      estado.guardados.set(id, { ...n, guardadoEn: Date.now() });
-      precargarImagen(n.imagen);
-      toast('Guardada · descargando el texto completo para leer sin conexión');
-      cargarArticulo(n, { traducirAhora: !!estado.ajustes.groqKey })
-        .then((art) => { if (!esLectorDe(id)) toast(necesitaTraduccion(art) ? 'Texto guardado (sin traducir: falta la clave de Groq)' : 'Texto completo listo sin conexión'); })
-        .catch(() => toast('Guardada solo con el resumen: no pude descargar el texto'));
-    }
-    render();
-    if (esLectorDe(id)) pintarLector();
-  }
-
   function precargarImagen(src) {
     if (!src) return;
     const i = new Image();
@@ -782,215 +590,1189 @@ Responde SOLO con JSON: {"t":["...", "..."]}`;
     i.src = src;
   }
 
+  // ================= RADAR INTERACTIVO =================
+  // Cada eco es una noticia: el sector es su categoría y la distancia al centro, su antigüedad.
+  const Alcance = (() => {
+    const ANILLOS = [[3, '3 h'], [12, '12 h'], [24, '1 día'], [72, '3 días']];
+    const MAX_H = 96;
+    const SECTOR = Math.PI / ORDEN_CAT.length;
+    let cv, ctx, w = 0, h = 0, R = 0, cx = 0, cy = 0, dpr = 1;
+    let ecos = [], sel = null, haz = Math.PI, sentido = -1, meta = null, girando = false, pasada = 0, raf = 0, ultimo = 0, alElegir = () => {}, col = {}, ro;
+    const api = { vivo: false };
+
+    const azar = (id, k) => { let x = 2166136261 ^ k; for (let i = 0; i < id.length; i++) { x ^= id.charCodeAt(i); x = Math.imul(x, 16777619); } x ^= x >>> 13; x = Math.imul(x, 0x5bd1e995); return ((x ^ (x >>> 15)) >>> 0) / 4294967296; };
+    const radio = (horas) => R * (0.17 + 0.83 * Math.min(1, Math.log1p(Math.max(0, horas) / 1.5) / Math.log1p(MAX_H / 1.5)));
+    const lugar = (e) => { e.x = cx + e.r * Math.cos(e.a); e.y = cy - e.r * Math.sin(e.a); };
+
+    function ubicar() {
+      for (const e of ecos) {
+        e.r = Math.min(R - 7, radio(e.horas));
+        const margen = Math.min(SECTOR * 0.42, 9 / Math.max(e.r, 1));
+        const eje = Math.min(SECTOR * 0.5, 27 / Math.max(e.r, 1)); // deja libre la escala de antigüedad
+        e.min = Math.PI - (e.k + 1) * SECTOR + (e.k === 1 ? eje : margen);
+        e.max = Math.PI - e.k * SECTOR - (e.k === 2 ? eje : margen);
+        e.a = e.min + azar(e.n.id, 7) * (e.max - e.min);
+        lugar(e);
+      }
+      // separa los ecos encimados sin sacarlos de su sector ni cambiar su antigüedad
+      for (let v = 0; v < 40; v++) {
+        for (let i = 0; i < ecos.length; i++) for (let j = i + 1; j < ecos.length; j++) {
+          const p = ecos[i], q = ecos[j], dx = p.x - q.x, dy = p.y - q.y, d = Math.hypot(dx, dy), m = p.t + q.t + 3.5;
+          if (d >= m || p.k !== q.k) continue;
+          const f = ((m - d) / 2) * (p.a >= q.a ? 1 : -1);
+          p.a = Math.min(p.max, Math.max(p.min, p.a + f / p.r)); q.a = Math.min(q.max, Math.max(q.min, q.a - f / q.r));
+          lugar(p); lugar(q);
+        }
+      }
+    }
+
+    function medir() {
+      const caja = cv.getBoundingClientRect();
+      if (!caja.width) return;
+      dpr = Math.min(3, window.devicePixelRatio || 1);
+      w = caja.width; h = caja.height;
+      cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+      R = Math.min(w / 2 - 2, h - 10); cx = w / 2; cy = h - 3;
+      ubicar(); if (sel) haz = sel.a; pintar();
+    }
+
+    api.tema = () => {
+      const c = getComputedStyle(document.documentElement);
+      const v = (k) => c.getPropertyValue(k).trim();
+      col = { linea: v('--linea'), suave: v('--texto3'), fondo: v('--fondo'), capa: v('--capa'), texto: v('--texto'), ambar: v('--ambar'), cian: v('--cian'),
+        cat: Object.fromEntries(ORDEN_CAT.map((k) => [k, v('--c-' + k)])) };
+      if (api.vivo) pintar();
+    };
+
+    function pintar() {
+      if (!ctx || !w) return;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, w, h);
+      // plato
+      ctx.fillStyle = col.capa;
+      ctx.beginPath(); ctx.arc(cx, cy, R, Math.PI, 0); ctx.closePath(); ctx.fill();
+      // estela del haz
+      const estela = 0.62, enMovimiento = girando || pasada > 0;
+      if (enMovimiento && ctx.createConicGradient) {
+        const g = ctx.createConicGradient(0, cx, cy);
+        const pos = (a) => ((-a / (2 * Math.PI)) % 1 + 1) % 1;
+        ctx.save(); ctx.beginPath(); ctx.arc(cx, cy, R, Math.PI, 0); ctx.closePath(); ctx.clip();
+        const cola = Math.min(Math.PI, Math.max(0, haz - sentido * estela));
+        const [p0, p1] = [pos(haz), pos(cola)];
+        const ini = Math.min(p0, p1), fin = Math.max(p0, p1);
+        if (fin - ini > 0.001 && fin - ini < 0.5) {
+          const c0 = p0 < p1 ? 0.34 : 0, c1 = p0 < p1 ? 0 : 0.34;
+          const rgba = (o) => `color-mix(in srgb, ${col.cian} ${Math.round(o * 100)}%, transparent)`;
+          try {
+            g.addColorStop(0, 'transparent'); g.addColorStop(ini, 'transparent'); g.addColorStop(ini, rgba(c0)); g.addColorStop(fin, rgba(c1)); g.addColorStop(fin, 'transparent'); g.addColorStop(1, 'transparent');
+            ctx.fillStyle = g; ctx.fillRect(0, 0, w, h);
+          } catch {}
+        }
+        ctx.restore();
+      }
+      // anillos y sectores
+      ctx.strokeStyle = col.linea; ctx.lineWidth = 1;
+      for (const [horas] of ANILLOS) { ctx.beginPath(); ctx.arc(cx, cy, radio(horas), Math.PI, 0); ctx.stroke(); }
+      ctx.beginPath(); ctx.arc(cx, cy, R, Math.PI, 0); ctx.closePath(); ctx.stroke();
+      for (let k = 1; k < ORDEN_CAT.length; k++) {
+        const a = Math.PI - k * SECTOR, r0 = R * 0.1;
+        ctx.beginPath(); ctx.moveTo(cx + r0 * Math.cos(a), cy - r0 * Math.sin(a)); ctx.lineTo(cx + R * Math.cos(a), cy - R * Math.sin(a)); ctx.stroke();
+      }
+      // haz
+      ctx.strokeStyle = col.cian; ctx.lineWidth = 1.5; ctx.globalAlpha = enMovimiento ? 1 : 0.55;
+      ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(cx + R * Math.cos(haz), cy - R * Math.sin(haz)); ctx.stroke(); ctx.globalAlpha = 1;
+      // ecos
+      for (const e of ecos) {
+        if (!e.visto) continue;
+        const c = col.cat[e.n.categoria] || col.texto, vista = leida(e.n.id);
+        if (e.brillo > 0.02) { ctx.globalAlpha = e.brillo * 0.3; ctx.fillStyle = c; ctx.beginPath(); ctx.arc(e.x, e.y, e.t + 7 * e.brillo, 0, 7); ctx.fill(); }
+        ctx.globalAlpha = vista ? 0.6 : 1;
+        ctx.beginPath(); ctx.arc(e.x, e.y, vista ? e.t - 0.8 : e.t, 0, 7);
+        if (vista) { ctx.fillStyle = col.capa; ctx.fill(); ctx.strokeStyle = c; ctx.lineWidth = 1.3; ctx.stroke(); } else { ctx.fillStyle = c; ctx.fill(); }
+        ctx.globalAlpha = 1;
+        if (esNueva(e.n)) { ctx.strokeStyle = col.ambar; ctx.lineWidth = 1.2; ctx.beginPath(); ctx.arc(e.x, e.y, e.t + 2.6, 0, 7); ctx.stroke(); }
+      }
+      // escala de antigüedad sobre el eje
+      ctx.font = `10.5px "B612 Mono", monospace`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      for (const [horas, t] of ANILLOS) {
+        const y = cy - radio(horas), an = ctx.measureText(t).width + 8;
+        ctx.fillStyle = col.capa; ctx.fillRect(cx - an / 2, y - 7, an, 14);
+        ctx.fillStyle = col.suave; ctx.fillText(t, cx, y + 0.5);
+      }
+      // retícula de la noticia elegida
+      if (sel && sel.visto) {
+        const m = sel.t + 6.5, l = 4.5;
+        ctx.strokeStyle = col.ambar; ctx.lineWidth = 1.8;
+        for (const [sx, sy] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) {
+          ctx.beginPath(); ctx.moveTo(sel.x + sx * m, sel.y + sy * (m - l)); ctx.lineTo(sel.x + sx * m, sel.y + sy * m); ctx.lineTo(sel.x + sx * (m - l), sel.y + sy * m); ctx.stroke();
+        }
+      }
+    }
+
+    function cuadro(t) {
+      raf = 0;
+      if (!cv || !cv.isConnected) { api.vivo = false; return; }
+      const dt = Math.min(50, t - ultimo) / 1000; ultimo = t;
+      let sigue = false;
+      if (girando || pasada > 0) {
+        const antes = haz;
+        haz += sentido * dt * 1.9;
+        let tope = false;
+        if (haz <= 0) { haz = 0; sentido = 1; tope = true; } else if (haz >= Math.PI) { haz = Math.PI; sentido = -1; tope = true; }
+        const [lo, hi] = [Math.min(antes, haz), Math.max(antes, haz)];
+        for (const e of ecos) if (e.a >= lo && e.a <= hi) { e.visto = true; e.brillo = 1; }
+        if (tope && !girando) pasada--;
+        sigue = true;
+        if (!girando && pasada <= 0) { ecos.forEach((e) => { e.visto = true; }); meta = sel ? sel.a : haz; }
+      } else if (meta != null) {
+        const d = meta - haz;
+        if (Math.abs(d) < 0.004) { haz = meta; meta = null; } else { haz += d * Math.min(1, dt * 11); sigue = true; }
+      }
+      for (const e of ecos) if (e.brillo > 0.02) { e.brillo *= Math.exp(-dt * 2.6); sigue = true; } else e.brillo = 0;
+      pintar();
+      if (sigue || meta != null) arrancar(t);
+    }
+    function arrancar(t) { if (!raf) { if (t == null) ultimo = performance.now(); raf = requestAnimationFrame(cuadro); } }
+
+    api.barrer = (si) => {
+      if (calma.matches) return;
+      if (si) { girando = true; meta = null; arrancar(); } else if (girando) { girando = false; pasada = 1; arrancar(); }
+    };
+
+    api.elegir = (e, { vibrar = true } = {}) => {
+      if (!e || e === sel) return;
+      sel = e;
+      if (vibrar) tic(5);
+      if (!girando && pasada <= 0) { if (calma.matches) haz = e.a; else meta = e.a; }
+      alElegir(e.n); arrancar();
+    };
+
+    function cercano(ev, max) {
+      const c = cv.getBoundingClientRect(), x = ev.clientX - c.left, y = ev.clientY - c.top;
+      let mejor = null, dm = max;
+      for (const e of ecos) { const d = Math.hypot(e.x - x, e.y - y); if (d < dm) { dm = d; mejor = e; } }
+      return mejor;
+    }
+
+    api.montar = (canvas, notas, destacadas, elegirCb) => {
+      const primera = !ecos.length;
+      const previoSel = sel?.n.id;
+      cv = canvas; ctx = cv.getContext('2d'); alElegir = elegirCb; api.vivo = true;
+      const ahora = Date.now(), vistos = new Set(ecos.filter((e) => e.visto).map((e) => e.n.id));
+      ecos = notas.map((n) => ({ n, k: ORDEN_CAT.indexOf(n.categoria), horas: (ahora - Date.parse(n.fecha)) / 3600e3, t: destacadas.has(n.id) ? 6 : 3.6, brillo: 0, visto: calma.matches || vistos.has(n.id) }))
+        .filter((e) => e.k >= 0 && e.horas <= MAX_H);
+      sel = ecos.find((e) => e.n.id === previoSel) || ecos[0] || null;
+      if (sel) alElegir(sel.n);
+      if (primera && !calma.matches && ecos.length) { haz = Math.PI; sentido = -1; pasada = Math.max(pasada, 1); } else if (!girando) ecos.forEach((e) => { e.visto = true; });
+      api.tema(); medir();
+      ro?.disconnect(); ro = new ResizeObserver(() => { if (cv.isConnected) medir(); }); ro.observe(cv);
+
+      let abajo = false, movido = false, elegidoAntes = null;
+      let x0 = 0, y0 = 0;
+      cv.onpointerdown = (ev) => { abajo = true; movido = false; x0 = ev.clientX; y0 = ev.clientY; elegidoAntes = sel; api.elegir(cercano(ev, 46)); };
+      cv.onpointermove = (ev) => { if (!abajo && ev.pointerType !== 'mouse') return; if (!movido && Math.hypot(ev.clientX - x0, ev.clientY - y0) < 8 && ev.pointerType !== 'mouse') return; movido = true; api.elegir(cercano(ev, ev.pointerType === 'mouse' ? 26 : 60)); };
+      cv.onpointerup = cv.onpointercancel = (ev) => { abajo = false; if (ev.type === 'pointercancel') movido = true; };
+      cv.onclick = (ev) => { const e = cercano(ev, 46); if (e && e === sel && (ev.pointerType === 'mouse' || (!movido && elegidoAntes === e))) abrirLector(e.n.id, ecos.map((x) => x.n.id)); };
+      cv.onkeydown = (ev) => {
+        const orden = [...ecos].sort((a, b) => b.a - a.a), i = orden.indexOf(sel);
+        if (ev.key === 'ArrowRight' || ev.key === 'ArrowLeft') { ev.preventDefault(); api.elegir(orden[(i + (ev.key === 'ArrowRight' ? 1 : -1) + orden.length) % orden.length]); }
+        if (ev.key === 'Enter' && sel) abrirLector(sel.n.id, ecos.map((x) => x.n.id));
+      };
+      arrancar();
+    };
+    api.repintar = () => { if (api.vivo) pintar(); };
+    return api;
+  })();
+
+  // ================= PIEZAS =================
+  function metaHtml(n, { cat = true } = {}) {
+    return `<p class="meta">${esNueva(n) ? '<span class="nueva" title="Nueva desde tu última visita"></span>' : ''}` +
+      `${cat ? `<b class="cat c-${esc(n.categoria)}">${esc(CATEGORIAS[n.categoria] || n.categoria)}</b> ` : ''}` +
+      `<span>${esc(n.fuente)}, ${esc(haceCuanto(n.fecha))}</span></p>`;
+  }
+
+  function resaltar(texto, q) {
+    const t = String(texto || '');
+    const b = plano(q).trim();
+    if (!b) return esc(t);
+    const p = plano(t);
+    if (p.length !== t.length) return esc(t);
+    let out = '', i = 0, j;
+    while ((j = p.indexOf(b, i)) >= 0) { out += esc(t.slice(i, j)) + '<mark>' + esc(t.slice(j, j + b.length)) + '</mark>'; i = j + b.length; }
+    return out + esc(t.slice(i));
+  }
+
+  function fila(n, { grande = false, texto = '', q = '', cat = true, extra = '', neutra = false } = {}) {
+    const vista = leida(n.id) && !neutra, activa = lector.nota?.id === n.id;
+    const img = n.imagen ? `<span class="fila-img"><img src="${esc(urlSegura(n.imagen))}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer"></span>` : '';
+    return `<article class="fila${grande && img ? ' grande' : ''}${vista ? ' leida' : ''}${activa ? ' activa' : ''}" data-id="${esc(n.id)}">` +
+      `<span class="gesto g-guardar" aria-hidden="true">${icono('guardar')}<i>${estado.guardados.has(n.id) ? 'Quitar' : 'Guardar'}</i></span>` +
+      `<span class="gesto g-leida" aria-hidden="true"><i>${vista ? 'No leída' : 'Leída'}</i>${icono('ojo')}</span>` +
+      `<a class="fila-cuerpo" href="${esc(urlSegura(n.url))}" draggable="false">${img}` +
+      `<span class="fila-txt"><h3>${resaltar(n.titulo, q)}</h3>${texto ? `<p class="porque">${resaltar(texto, q)}</p>` : ''}${metaHtml(n, { cat })}${extra}</span></a></article>`;
+  }
+
+  const vacio = (titulo, txt, boton = '') => `<div class="vacio"><h3>${esc(titulo)}</h3><p>${esc(txt)}</p>${boton}</div>`;
+  const cargandoHtml = () => `<div class="espera">${'<div><i></i><i></i><i></i></div>'.repeat(5)}</div>`;
+
+  function avisosHtml() {
+    const avisos = [...(estado.datos?.avisos || [])];
+    if (estado.desdeCache && estado.datos) avisos.unshift(`Sin conexión. Estas noticias son de ${haceCuanto(estado.datos.generado)}.`);
+    return avisos.length ? `<div class="aviso">${avisos.map((a) => `<p>${esc(a)}</p>`).join('')}</div>` : '';
+  }
+
+  // ================= VISTA: HOY =================
+  function topDelDia() {
+    const items = visibles(), mapa = new Map(items.map((n) => [n.id, n]));
+    const top = (estado.datos?.resumenDia?.items || []).map((r) => ({ n: mapa.get(r.id), porque: r.porque })).filter((r) => r.n);
+    return top;
+  }
+
+  function porContinuar() {
+    return [...estado.historial.values()]
+      .filter((h) => h.abierta && h.avance > 0.06 && h.avance < 0.9 && Date.now() - h.leidoEn < 7 * 86400e3 && estado.descargados.has(h.id))
+      .sort((a, b) => b.leidoEn - a.leidoEn)[0];
+  }
+
+  function vistaHoy() {
+    const d = estado.datos;
+    if (!d) {
+      return `<header class="cab"><div><h1>Radar</h1><p class="cab-sub">Buscando noticias</p></div></header>` +
+        (estado.cargando ? cargandoHtml() : vacio('No hay noticias en este dispositivo', 'Conéctate a internet y vuelve a intentarlo.', '<button class="boton fuerte" data-accion="refrescar">Buscar noticias</button>'));
+    }
+    const items = visibles();
+    const nuevas = items.filter(esNueva).length;
+    const top = topDelDia();
+    const cuenta = Object.fromEntries(ORDEN_CAT.map((k) => [k, items.filter((n) => n.categoria === k).length]));
+    const sigue = porContinuar();
+    const sinBajar = top.filter((r) => !estado.descargados.has(r.n.id)).length;
+
+    let html = `<header class="cab"><div><h1>Radar</h1><p class="cab-sub">${esc(mayus(fechaLarga(d.fecha)))}. ${nuevas ? `<button class="enlace" data-accion="vernuevas">${plural(nuevas, 'nueva', 'nuevas')}</button>` : `Actualizado ${esc(haceCuanto(d.generado))}`}</p></div>
+      <button class="icono" data-accion="refrescar" aria-label="Buscar noticias nuevas">${icono('refrescar')}</button></header>${avisosHtml()}`;
+
+    html += `<section class="alcance" aria-label="Radar de noticias">
+      <canvas id="alcance" tabindex="0" role="img" aria-label="Radar con ${items.length} noticias por categoría y antigüedad. Usa las flechas para recorrerlas."></canvas>
+      <div class="sectores">${ORDEN_CAT.map((k) => `<button data-sector="${k}" class="c-${k}"><span>${CATEGORIAS[k]}</span><b>${cuenta[k]}</b></button>`).join('')}</div>
+      <a class="eco" id="eco" href="#"></a></section>`;
+
+    if (sigue) {
+      html += `<section class="seguir"><a class="seguir-cuerpo" href="#" data-seguir="${esc(sigue.id)}"><span class="seguir-txt"><small>Sigue leyendo</small><strong>${esc(sigue.titulo)}</strong></span><span class="mono">${Math.round(sigue.avance * 100)} %</span><i style="width:${Math.round(sigue.avance * 100)}%"></i></a></section>`;
+    }
+
+    if (top.length) {
+      const [primera, ...resto] = top;
+      html += `<section class="bloque"><h2>Lo más importante de hoy</h2>${fila(primera.n, { grande: true, texto: primera.porque || primera.n.resumen })}
+        <div class="filas">${resto.map((r) => fila(r.n, { texto: r.porque })).join('')}</div>
+        <div class="acciones">${Voz.hay() ? `<button class="boton" data-accion="oirtop">${icono('escuchar')}<span>Escuchar</span></button>` : ''}
+        <button class="boton" data-accion="bajartop"${sinBajar ? '' : ' disabled'}>${icono(sinBajar ? 'bajar' : 'listo')}<span>${sinBajar ? `Descargar las ${top.length}` : 'Listas sin conexión'}</span></button></div></section>`;
+    }
+
+    const ef = d.efemerides;
+    if (ef?.items?.length) {
+      html += `<section class="bloque"><h2>Un día como hoy</h2><ol class="efem" tabindex="0" aria-label="Efemérides">` +
+        ef.items.map((e) => `<li><b>${esc(e.anio)}</b><p>${esc(e.texto)}</p></li>`).join('') +
+        `</ol>${ef.fuente ? `<a class="enlace" href="${esc(urlSegura(ef.fuente))}" target="_blank" rel="noopener">Ver la fecha completa en Wikipedia</a>` : ''}</section>`;
+    }
+
+    const enTop = new Set(top.map((r) => r.n.id));
+    const recientes = items.filter((n) => !enTop.has(n.id) && !leida(n.id)).slice(0, 8);
+    if (recientes.length) {
+      html += `<section class="bloque"><h2>Recién llegadas</h2><div class="filas">${recientes.map((n) => fila(n)).join('')}</div>
+        <button class="boton ancho" data-accion="vertodas"><span>Ver las ${items.length} noticias</span></button></section>`;
+    } else if (items.length) {
+      html += `<section class="bloque">${vacio('Estás al día', 'Leíste todo lo que llegó. Radar busca noticias cada 3 horas.')}</section>`;
+    }
+    return html;
+  }
+
+  function pintarEco(n) {
+    const a = $('#eco');
+    if (!a) return;
+    a.dataset.id = n.id; a.href = urlSegura(n.url);
+    a.innerHTML = `<strong>${esc(n.titulo)}</strong>${metaHtml(n)}`;
+  }
+
+  // ================= VISTA: EXPLORAR =================
+  function filtrar() {
+    const { cat, q, sinLeer, fuente } = estado.filtro;
+    const palabras = plano(q).split(/\s+/).filter(Boolean);
+    return visibles().filter((n) => {
+      if (cat === 'nuevas') { if (!esNueva(n)) return false; } else if (cat && n.categoria !== cat) return false;
+      if (sinLeer && leida(n.id)) return false;
+      if (fuente && n.fuente !== fuente) return false;
+      if (!palabras.length) return true;
+      const t = plano(`${n.titulo} ${n.resumen || ''} ${n.tituloOriginal || ''} ${n.fuente}`);
+      return palabras.every((p) => t.includes(p));
+    });
+  }
+
+  function vistaExplorar() {
+    const f = estado.filtro;
+    if (!estado.datos) return `<header class="cab"><div><h1>Explorar</h1></div></header>${cargandoHtml()}`;
+    return `<div class="explorar-cab">
+        <label class="buscador">${icono('buscar')}<input id="busca" type="search" enterkeyhint="search" placeholder="Buscar en las noticias" aria-label="Buscar en las noticias" value="${esc(f.q)}" autocomplete="off" autocapitalize="off"><button class="icono" data-accion="limpiarbusca" aria-label="Borrar búsqueda" ${f.q ? '' : 'hidden'}>${icono('cerrar')}</button></label>
+        <div class="chips" id="chips">${chipsHtml()}</div></div>
+      <div id="resultados">${resultadosHtml()}</div>`;
+  }
+  function chipsHtml() {
+    const f = estado.filtro;
+    const chip = (k, t, clase = '') => `<button class="chip ${clase}" data-cat="${k}" aria-pressed="${f.cat === k}">${t}</button>`;
+    return chip('', 'Todas') + (visibles().some(esNueva) || f.cat === 'nuevas' ? chip('nuevas', 'Nuevas') : '') + ORDEN_CAT.map((k) => chip(k, CATEGORIAS[k], 'c-' + k)).join('') +
+      `<button class="chip" data-accion="sinleer" aria-pressed="${f.sinLeer}">Sin leer</button>` +
+      `<button class="chip" data-accion="filtrofuente" aria-pressed="${!!f.fuente}">${icono('filtro')}${f.fuente ? esc(f.fuente) : 'Fuente'}</button>`;
+  }
+  function resultadosHtml() {
+    const lista = filtrar(), f = estado.filtro;
+    if (!lista.length) {
+      return vacio(f.q ? `Sin resultados para "${f.q}"` : 'No queda nada en este filtro', 'Prueba con otra palabra o quita los filtros.', '<button class="boton" data-accion="quitarfiltros">Quitar filtros</button>');
+    }
+    const usado = !!f.q || !!localStorageSeguro('gestos') || !('ontouchstart' in window);
+    let html = usado ? '' : `<p class="pista" id="pista"><span>Desliza una noticia a la derecha para guardarla o a la izquierda para marcarla como leída.</span><button class="enlace" data-accion="pista">Entendido</button></p>`;
+    let dia = null, abierto = false, grandeEn = null;
+    for (const n of lista) {
+      const d = nombreDia(n.fecha);
+      if (d !== dia) {
+        if (abierto) html += '</div></section>';
+        html += `<section class="dia"><h2>${esc(d)}</h2><div class="filas">`; dia = d; abierto = true; grandeEn = null;
+      }
+      const grande = !f.q && grandeEn == null && !!n.imagen;
+      if (grande) grandeEn = n.id;
+      html += fila(n, { grande, q: f.q, texto: f.q || grande ? n.resumen : '', cat: !ORDEN_CAT.includes(f.cat) });
+    }
+    return html + (abierto ? '</div></section>' : '');
+  }
+  function pintarResultados() {
+    const r = $('#resultados'), c = $('#chips');
+    if (r) r.innerHTML = resultadosHtml();
+    if (c) { const x = c.scrollLeft; c.innerHTML = chipsHtml(); c.scrollLeft = x; }
+    const b = $('[data-accion="limpiarbusca"]'); if (b) b.hidden = !estado.filtro.q;
+  }
+  function localStorageSeguro(k, v) {
+    try { if (v === undefined) return localStorage.getItem('radar.' + k); localStorage.setItem('radar.' + k, v); } catch {}
+    return null;
+  }
+
+  // ================= VISTA: GUARDADOS =================
+  function vistaGuardados() {
+    const guardadas = [...estado.guardados.values()].sort((a, b) => (b.guardadoEn || 0) - (a.guardadoEn || 0));
+    const historial = [...estado.historial.values()].filter((h) => h.abierta).sort((a, b) => b.leidoEn - a.leidoEn);
+    const t = estado.tabGuardados;
+    let html = `<header class="cab"><div><h1>Guardados</h1></div></header>
+      <div class="segmentos" role="tablist"><button role="tab" data-tabg="guardadas" aria-selected="${t === 'guardadas'}">Guardadas <span class="mono">${guardadas.length}</span></button><button role="tab" data-tabg="historial" aria-selected="${t === 'historial'}">Leídas <span class="mono">${historial.length}</span></button></div>`;
+    if (t === 'historial') {
+      return html + (historial.length ? `<div class="filas">${historial.slice(0, 120).map((n) => fila(n, { neutra: true })).join('')}</div>` : vacio('Todavía no abriste noticias', 'Las que leas quedan aquí para volver a encontrarlas.'));
+    }
+    if (!guardadas.length) return html + vacio('No tienes noticias guardadas', 'Toca el marcador dentro de una noticia, o deslízala a la derecha en la lista. Se guarda con su texto completo.');
+    const faltan = guardadas.filter((n) => !estado.descargados.has(n.id));
+    if (faltan.length) html += `<div class="acciones"><button class="boton" data-accion="bajarguardadas">${icono('bajar')}<span>Descargar ${plural(faltan.length, 'pendiente', 'pendientes')}</span></button></div>`;
+    return html + `<div class="filas">${guardadas.map((n) => fila(n, { extra: `<p class="offline ${estado.descargados.has(n.id) ? 'si' : ''}">${estado.descargados.has(n.id) ? 'Completa sin conexión' : 'Solo el resumen'}</p>` })).join('')}</div>`;
+  }
+
+  // ================= RENDER =================
+  const posiciones = {};
+  function render({ conservar = false } = {}) {
+    const p = $('#panel'), v = estado.vista;
+    const foco = document.activeElement?.id === 'busca';
+    if (conservar && (foco || v === 'ajustes') && $('#vista').innerHTML) { if (v === 'explorar') pintarResultados(); return; }
+    const y = conservar ? p.scrollTop : (posiciones[v] || 0);
+    $('#vista').innerHTML = { hoy: vistaHoy, explorar: vistaExplorar, guardados: vistaGuardados, ajustes: vistaAjustes }[v]();
+    $('#vista').dataset.vista = v;
+    if (v === 'hoy' && estado.datos) Alcance.montar($('#alcance'), visibles(), new Set(topDelDia().map((r) => r.n.id)), pintarEco);
+    else Alcance.vivo = false;
+    if (v === 'hoy' && estado.cargando) marcarCarga(true);
+    p.scrollTop = y;
+    $$('#nav button').forEach((b) => { if (b.dataset.vista === v) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current'); });
+    pintarPaquete();
+  }
+
+  function mostrarVista(v) {
+    posiciones[estado.vista] = $('#panel').scrollTop;
+    if (estado.vista === v) posiciones[v] = 0;
+    estado.vista = v;
+    render();
+  }
+  function irA(v) {
+    if (v === estado.vista) { $('#panel').scrollTo({ top: 0, behavior: calma.matches ? 'auto' : 'smooth' }); return; }
+    if (v === 'hoy') return cerrarCapa('seccion');
+    if (!capas.includes('seccion')) { capas.push('seccion'); history.pushState({ capa: 'seccion' }, ''); }
+    mostrarVista(v);
+  }
+
+  // ================= CAPAS: el botón atrás cierra lo último que abriste =================
+  const capas = [];
+  let ignorarPop = 0;
+  function abrirCapa(nombre) {
+    if (nombre !== 'seccion') $('#' + nombre).hidden = false;
+    if (!capas.includes(nombre)) { capas.push(nombre); history.pushState({ capa: nombre }, ''); }
+  }
+  function ocultarCapa(nombre) {
+    const i = capas.indexOf(nombre);
+    if (i >= 0) capas.splice(i, 1);
+    if (nombre === 'seccion') return mostrarVista('hoy');
+    $('#' + nombre).hidden = true;
+    if (nombre === 'hoja') alCerrarHoja();
+    if (nombre === 'lector') alCerrarLector();
+  }
+  function cerrarCapa(nombre = capas[capas.length - 1]) {
+    if (!nombre || !capas.includes(nombre)) return;
+    ocultarCapa(nombre);
+    ignorarPop++;
+    history.back();
+  }
+  window.addEventListener('popstate', () => {
+    if (ignorarPop) { ignorarPop--; return; }
+    const top = capas[capas.length - 1];
+    if (top) ocultarCapa(top);
+  });
+
+  // ================= LECTOR =================
+  const esLectorDe = (id) => !!lector.nota && lector.nota.id === id;
+  const LETRAS = { serif: 'var(--serif)', sans: 'var(--sans)' };
+  function lectorEstado(txt) {
+    if (!lector.nota || !enCurso.has(lector.nota.id)) return;
+    lector.estado = txt;
+    const el = $('#lecEstado'); if (el) el.textContent = txt;
+  }
+
+  function anotarLectura(n, cambios = {}) {
+    const previo = estado.historial.get(n.id) || {};
+    const { texto, guardadoEn, ...nota } = n;
+    const h = { ...previo, ...nota, leidoEn: Date.now(), ...cambios };
+    estado.historial.set(n.id, h);
+    Repo.anotar(h);
+    if (estado.historial.size > MAX_HISTORIAL) {
+      const viejos = [...estado.historial.values()].sort((a, b) => a.leidoEn - b.leidoEn).slice(0, estado.historial.size - MAX_HISTORIAL);
+      viejos.forEach((v) => { estado.historial.delete(v.id); Repo.olvidar(v.id); });
+    }
+  }
+  function marcarLeida(id, si) {
+    const n = buscarNota(id);
+    if (!n) return;
+    if (si) anotarLectura(n, { abierta: !!estado.historial.get(id)?.abierta });
+    else { estado.historial.delete(id); Repo.olvidar(id); }
+    refrescarFilas(id);
+  }
+  function refrescarFilas(id) {
+    $$('#panel .fila').forEach((f) => {
+      if (f.dataset.id === id) {
+        f.classList.toggle('leida', leida(id));
+        if (leida(id)) $('.nueva', f)?.remove();
+        $('.g-leida i', f).textContent = leida(id) ? 'No leída' : 'Leída';
+        $('.g-guardar i', f).textContent = estado.guardados.has(id) ? 'Quitar' : 'Guardar';
+      }
+      f.classList.toggle('activa', lector.nota?.id === f.dataset.id);
+    });
+    Alcance.repintar();
+  }
+
+  function abrirLector(id, cola) {
+    const n = buscarNota(id);
+    if (!n || (esLectorDe(id) && !$('#lector').hidden)) return;
+    if (cola) estado.cola = cola;
+    guardarPosicion();
+    const previa = estado.historial.get(id);
+    const anterior = lector.nota?.id;
+    Object.assign(lector, { nota: n, art: null, error: null, modo: 'es', estado: '', puntos: false, volver: previa?.abierta && previa.avance > 0.04 && previa.avance < 0.95 ? previa.bloque : null });
+    anotarLectura(n, { abierta: true });
+    abrirCapa('lector');
+    pintarLector();
+    $('#lector').scrollTop = 0;
+    refrescarFilas(id); if (anterior) refrescarFilas(anterior);
+    cargarEnLector();
+  }
+
+  function alCerrarLector() {
+    guardarPosicion();
+    const id = lector.nota?.id;
+    Object.assign(lector, { nota: null, art: null, error: null, puntos: false });
+    if (ancho.matches) { $('#lector').hidden = false; pintarLectorVacio(); if (id) refrescarFilas(id); } else render({ conservar: true });
+  }
+
+  function cargarEnLector(forzar = false) {
+    const n = lector.nota;
+    if (!n) return;
+    lector.error = null;
+    lector.estado = 'Abriendo la noticia';
+    pintarLector();
+    cargarArticulo(n, { forzar })
+      .then((art) => {
+        if (!esLectorDe(n.id)) return;
+        const yaPintado = lector.art === art; lector.art = art;
+        if (!yaPintado || necesitaTraduccion(art)) pintarLector(); else pintarBarra();
+      })
+      .catch((e) => {
+        if (!esLectorDe(n.id)) return;
+        if (lector.art) toast(e.message); else lector.error = e;
+        pintarLector();
+      });
+  }
+
+  function siguienteDe(id, paso = 1) {
+    const cola = estado.cola.length ? estado.cola : visibles().map((n) => n.id);
+    let i = cola.indexOf(id);
+    for (i += paso; i >= 0 && i < cola.length; i += paso) {
+      const n = buscarNota(cola[i]);
+      if (n && (paso < 0 || !leida(n.id))) return n;
+    }
+    return paso > 0 ? visibles().find((n) => n.id !== id && !leida(n.id)) : null;
+  }
+
+  function pintarLectorVacio() {
+    $('#lector').innerHTML = `<div class="lec-vacio"><h2>Elige una noticia</h2><p>Se abre aquí, completa y en español.</p>
+      <dl><div><dt>J</dt><dd>siguiente</dd></div><div><dt>K</dt><dd>anterior</dd></div><div><dt>S</dt><dd>guardar</dd></div><div><dt>L</dt><dd>escuchar</dd></div><div><dt>/</dt><dd>buscar</dd></div><div><dt>R</dt><dd>actualizar</dd></div></dl></div>`;
+  }
+
+  function textoBloque(art, b, i) {
+    if (lector.modo === 'es' && art.idioma === 'en') return art.tr?.[i] ?? b.x;
+    return b.x;
+  }
+  function htmlBloque(art, b, i) {
+    if (b.t === 'img') return `<figure class="lec-fig"><img src="${esc(urlSegura(b.src))}" alt="${esc(b.alt)}" loading="lazy" referrerpolicy="no-referrer"></figure>`;
+    const pendiente = lector.modo === 'es' && art.idioma === 'en' && art.tr?.[i] == null && estado.ajustes.groqKey && enCurso.has(art.id) ? ' pendiente' : '';
+    const tag = { h: 'h2', p: 'p', li: 'li', q: 'blockquote', cap: 'p' }[b.t] || 'p';
+    return `<${tag} class="lec-${b.t}${pendiente}" data-i="${i}">${esc(textoBloque(art, b, i))}</${tag}>`;
+  }
+
+  function pintarBarra() {
+    const n = lector.nota, art = lector.art;
+    const barra = $('#lecBarra');
+    if (!n || !barra) return;
+    const guardada = estado.guardados.has(n.id);
+    const ingles = art && art.idioma === 'en';
+    barra.innerHTML = `<button class="icono" data-lector="cerrar" aria-label="Volver">${icono(ancho.matches ? 'cerrar' : 'atras')}</button>
+      <span id="lecEstado" class="lec-estado" role="status">${esc(textoEstado())}</span>
+      ${ingles ? `<button class="idioma" data-lector="idioma" aria-label="Cambiar idioma: ahora en ${lector.modo === 'es' ? 'español' : 'inglés'}"><span ${lector.modo === 'es' ? 'class="si"' : ''}>ES</span><span ${lector.modo === 'en' ? 'class="si"' : ''}>EN</span></button>` : ''}
+      <button class="icono aa" data-lector="texto" aria-label="Tamaño y tipo de letra">Aa</button>
+      <button class="icono${guardada ? ' si' : ''}" data-guardar="${esc(n.id)}" aria-label="${guardada ? 'Quitar de guardados' : 'Guardar'}" aria-pressed="${guardada}">${icono('guardar')}</button>
+      <button class="icono" data-compartir="${esc(n.id)}" aria-label="Compartir">${icono('compartir')}</button>
+      <i class="avance" id="avance"></i>`;
+    medirAvance();
+  }
+
+  function textoEstado() {
+    const n = lector.nota, art = lector.art;
+    if (lector.error) return lector.error.tipo === 'bloqueo' ? 'Solo el resumen' : 'Sin texto completo';
+    if (enCurso.has(n.id)) return lector.estado;
+    if (!art) return '';
+    if (lector.modo === 'en') return 'Original en inglés';
+    if (necesitaTraduccion(art)) return 'Falta traducir';
+    const min = Math.round((art.palabras * (1 - (lector.avance || 0))) / 220);
+    return lector.avance > 0.93 ? 'Terminaste' : min < 1 ? 'Menos de 1 min' : `${lector.avance > 0.04 ? 'Te quedan ' : ''}${min} min${lector.avance > 0.04 ? '' : ' de lectura'}`;
+  }
+
+  function pintarLector() {
+    const n = lector.nota;
+    if (!n) return;
+    const art = lector.art, raiz = $('#lector');
+    const ingles = art ? art.idioma === 'en' : esIngles(n);
+
+    let cuerpo = '';
+    if (art) {
+      let lista = false;
+      art.bloques.forEach((b, i) => {
+        if (b.t === 'li' && !lista) { cuerpo += '<ul class="lec-ul">'; lista = true; }
+        if (b.t !== 'li' && lista) { cuerpo += '</ul>'; lista = false; }
+        cuerpo += htmlBloque(art, b, i);
+      });
+      if (lista) cuerpo += '</ul>';
+      if (ingles && lector.modo === 'es' && necesitaTraduccion(art)) {
+        if (!estado.ajustes.groqKey) cuerpo = avisoClave() + cuerpo;
+        else if (!enCurso.has(n.id)) cuerpo = `<div class="lec-aviso"><p>Una parte del texto sigue en inglés.</p><button class="boton fuerte" data-lector="traducir"><span>Traducir ahora</span></button></div>${cuerpo}`;
+      }
+    } else if (lector.error) {
+      cuerpo = resumenPrevio(n) + avisoError(lector.error);
+    } else {
+      cuerpo = resumenPrevio(n) + `<div class="espera texto"><i></i><i></i><i></i><i></i></div>`;
+    }
+
+    const conImagen = n.imagen && !(art && art.bloques.slice(0, 3).some((b) => b.t === 'img'));
+    const sig = siguienteDe(n.id);
+    const y = raiz.scrollTop, mismo = raiz.dataset.id === n.id;
+    raiz.hidden = false; raiz.dataset.id = n.id;
+    raiz.innerHTML = `<header class="lec-barra" id="lecBarra"></header>
+      <article class="lec">
+        ${conImagen ? `<img class="lec-foto" src="${esc(urlSegura(n.imagen))}" alt="" referrerpolicy="no-referrer">` : ''}
+        <div class="lec-hoja">
+          <p class="meta"><b class="cat c-${esc(n.categoria)}">${esc(CATEGORIAS[n.categoria] || n.categoria)}</b> <span>${esc(n.fuente)}, ${esc(haceCuanto(n.fecha))}</span></p>
+          <h1>${esc(lector.modo === 'en' && n.tituloOriginal ? n.tituloOriginal : n.titulo)}</h1>
+          ${art?.autor ? `<p class="lec-autor">${esc(art.autor.slice(0, 120))}</p>` : ''}
+          <div class="acciones">${Voz.hay() ? `<button class="boton" data-lector="escuchar">${icono('escuchar')}<span>Escuchar</span></button>` : ''}
+            ${art ? `<button class="boton" data-lector="puntos" aria-expanded="${lector.puntos}">${icono('puntos')}<span>Puntos clave</span></button>` : ''}</div>
+          <div id="lecPuntos">${lector.puntos ? puntosHtml(art) : ''}</div>
+          <div class="lec-cuerpo" id="lecCuerpo">${cuerpo}</div>
+          <footer class="lec-pie"><p>Publicado por ${esc(n.fuente)}.${ingles ? ' Traducción automática para lectura personal.' : ''}</p>
+            <a class="boton" href="${esc(urlSegura(n.url))}" target="_blank" rel="noopener">${icono('fuera')}<span>Abrir original</span></a></footer>
+          ${sig ? `<section class="lec-sig"><h2>Sigue con</h2>${fila(sig)}</section>` : ''}
+        </div>
+      </article>`;
+    pintarBarra();
+    if (mismo) raiz.scrollTop = y;
+    if (art && lector.volver != null) {
+      const el = $(`#lecCuerpo [data-i="${lector.volver}"]`);
+      lector.volver = null;
+      if (el) raiz.scrollTop = el.offsetTop + $('.lec-hoja', raiz).offsetTop - 90;
+    }
+    Voz.marcar();
+  }
+
+  const resumenPrevio = (n) => (n.resumen ? `<p class="lec-resumen">${esc(n.resumen)}</p>` : '');
+
+  function avisoClave() {
+    return `<div class="lec-aviso"><p><strong>Esta noticia está en inglés.</strong> Con tu clave gratuita de Groq la lees completa en español. La clave queda solo en este dispositivo.</p>
+      <button class="boton fuerte" data-lector="clave"><span>Agregar clave</span></button></div>`;
+  }
+  function avisoError(e) {
+    if (e.tipo === 'sinclave' || e.tipo === 'clave') return avisoClave();
+    const n = lector.nota, detalle = e.detalle ? `<p class="detalle">${esc(e.detalle)}</p>` : '';
+    if (e.tipo === 'bloqueo') {
+      const ingles = esIngles(n);
+      return `<div class="lec-aviso"><p><strong>${esc(n.fuente)} no permite leer sus artículos desde otras apps.</strong> Ábrelo en tu navegador${ingles ? ', ya traducido por Google' : ''}.</p>
+        <div class="acciones"><a class="boton fuerte" href="${esc(urlSegura(ingles ? urlTraducida(n.url) : n.url))}" target="_blank" rel="noopener"><span>${ingles ? 'Leer traducida' : 'Abrir en el navegador'}</span></a>
+        <button class="boton" data-lector="forzar"><span>Intentar de nuevo</span></button></div>${detalle}</div>`;
+    }
+    return `<div class="lec-aviso"><p><strong>No se pudo descargar el texto completo.</strong> ${esc(e.message || '')}</p>
+      <button class="boton" data-lector="forzar"><span>Intentar de nuevo</span></button>${detalle}</div>`;
+  }
+
+  function pintarTraducciones(art, indices) {
+    if (lector.modo !== 'es') return;
+    for (const i of indices) {
+      const el = $(`#lecCuerpo [data-i="${i}"]`);
+      if (el && art.tr[i] != null) { el.textContent = art.tr[i]; el.classList.remove('pendiente'); }
+    }
+  }
+  function iniciarTraduccion() {
+    const n = lector.nota, art = lector.art;
+    if (!n || !art || !necesitaTraduccion(art)) return;
+    if (!estado.ajustes.groqKey) return abrirClave();
+    lector.modo = 'es';
+    cargarArticulo(n, { traducirAhora: true })
+      .then(() => { if (esLectorDe(n.id)) pintarLector(); })
+      .catch((e) => { if (esLectorDe(n.id)) { toast(e.message); pintarLector(); } });
+    pintarLector();
+  }
+
+  // ---------- avance de lectura ----------
+  let marcaAvance = 0;
+  function medirAvance() {
+    const raiz = $('#lector'), cuerpo = $('#lecCuerpo');
+    if (!lector.nota || !cuerpo) return;
+    const ini = cuerpo.offsetTop, alto = cuerpo.offsetHeight;
+    lector.avance = lector.art ? Math.max(0, Math.min(1, (raiz.scrollTop + raiz.clientHeight - ini) / Math.max(1, alto))) : 0;
+    if (raiz.scrollTop < 40) lector.avance = 0;
+    const barra = $('#avance'); if (barra) barra.style.transform = `scaleX(${lector.avance})`;
+    if (lector.art && !enCurso.has(lector.nota.id)) { const el = $('#lecEstado'); if (el) el.textContent = textoEstado(); }
+  }
+  function guardarPosicion() {
+    const n = lector.nota;
+    if (!n || !lector.art) return;
+    const borde = $('#lector').getBoundingClientRect().top + 90;
+    const el = $$('#lecCuerpo [data-i]').find((x) => x.getBoundingClientRect().bottom > borde);
+    anotarLectura(n, { abierta: true, avance: Math.max(0, lector.avance || 0), bloque: el ? Number(el.dataset.i) : 0 });
+  }
+
+  // ---------- puntos clave ----------
+  const SYS_PUNTOS = `Eres editor de una app de noticias de ciencia, tecnología e historia para lectores de Perú.
+Lee el artículo y entrega en español latinoamericano:
+- "puntos": de 3 a 5 ideas principales. Cada una es una oración completa de máximo 170 caracteres, con el dato concreto (cifra, nombre, lugar o fecha) cuando el texto lo dé.
+- "sentido": una oración de máximo 200 caracteres que explique qué cambia o por qué interesa.
+Usa solo información del texto. No inventes ni opines. Responde SOLO con JSON: {"puntos":["..."],"sentido":"..."}`;
+  function puntosHtml(art) {
+    if (!art?.puntos) return `<div class="puntos espera texto"><i></i><i></i><i></i></div>`;
+    return `<div class="puntos"><ul>${art.puntos.map((p) => `<li>${esc(p)}</li>`).join('')}</ul>${art.sentido ? `<p>${esc(art.sentido)}</p>` : ''}</div>`;
+  }
+  async function alternarPuntos() {
+    const art = lector.art, n = lector.nota;
+    if (!art) return;
+    if (!art.puntos && !estado.ajustes.groqKey) { toast('Los puntos clave usan tu clave de Groq'); return abrirClave(); }
+    lector.puntos = !lector.puntos;
+    const caja = $('#lecPuntos'), boton = $('[data-lector="puntos"]');
+    boton?.setAttribute('aria-expanded', lector.puntos);
+    caja.innerHTML = lector.puntos ? puntosHtml(art) : '';
+    if (!lector.puntos || art.puntos) return;
+    try {
+      const texto = art.bloques.map((b, i) => (TIPOS_TEXTO.has(b.t) ? art.tr?.[i] ?? b.x : '')).filter(Boolean).join('\n').slice(0, 14000);
+      const { res } = await groq(SYS_PUNTOS, `Título: ${n.titulo}\n\n${texto}`, { maxTokens: 2000 });
+      const puntos = (Array.isArray(res?.puntos) ? res.puntos : []).map(String).filter(Boolean).slice(0, 5);
+      if (!puntos.length) throw new Error('Groq no devolvió los puntos clave. Inténtalo otra vez.');
+      art.puntos = puntos; art.sentido = String(res.sentido || '');
+      await Repo.guardarArticulo(art);
+      if (esLectorDe(n.id) && lector.puntos) $('#lecPuntos').innerHTML = puntosHtml(art);
+    } catch (e) {
+      if (esLectorDe(n.id)) { lector.puntos = false; $('#lecPuntos').innerHTML = ''; $('[data-lector="puntos"]')?.setAttribute('aria-expanded', 'false'); }
+      toast(e.message);
+    }
+  }
+
+  // ================= VOZ =================
+  const Voz = (() => {
+    const web = 'speechSynthesis' in window ? window.speechSynthesis : null;
+    const nativo = () => PLUGINS().TextToSpeech || null;
+    const PREFERIDAS = ['es-PE', 'es-MX', 'es-US', 'es-419', 'es-CO', 'es-CL', 'es-AR', 'es-ES'];
+    let cola = [], i = 0, sonando = false, turno = 0, titulo = '', idNota = null, idiomaNativo = null;
+    const api = { hay: () => !!(nativo() || web), activa: () => cola.length > 0 };
+
+    const vozWeb = () => {
+      const vs = web.getVoices().filter((v) => /^es/i.test(v.lang));
+      for (const l of PREFERIDAS) { const v = vs.find((x) => x.lang.replace('_', '-') === l); if (v) return v; }
+      return vs[0] || null;
+    };
+    const trozos = (t) => {
+      const out = [];
+      for (let o of (t.match(/[^.!?…]+[.!?…]*["”»)]*\s*/g) || [t])) {
+        while (o.length > 240) { const c = o.lastIndexOf(' ', 240); out.push(o.slice(0, c > 60 ? c : 240)); o = o.slice(c > 60 ? c : 240); }
+        if (out.length && (out[out.length - 1] + o).length < 180) out[out.length - 1] += o; else out.push(o);
+      }
+      return out.map((x) => x.trim()).filter(Boolean);
+    };
+
+    function decirWeb(t) {
+      return new Promise((ok) => {
+        const u = new SpeechSynthesisUtterance(t), v = vozWeb();
+        if (v) { u.voice = v; u.lang = v.lang; } else u.lang = 'es-MX';
+        u.rate = estado.ajustes.velocidad || 1;
+        u.onend = () => ok(true); u.onerror = () => ok(false);
+        web.speak(u);
+      });
+    }
+    async function decirNativo(t) {
+      const P = nativo();
+      if (!idiomaNativo) {
+        idiomaNativo = 'es-ES';
+        try { const { languages } = await P.getSupportedLanguages(); idiomaNativo = PREFERIDAS.find((l) => languages.some((x) => x.replace('_', '-') === l)) || languages.find((x) => /^es/i.test(x)) || 'es-ES'; } catch {}
+      }
+      await P.speak({ text: t, lang: idiomaNativo, rate: estado.ajustes.velocidad || 1, pitch: 1, volume: 1, category: 'playback' });
+      return true;
+    }
+    const callar = () => { turno++; try { if (nativo()) nativo().stop(); else web?.cancel(); } catch {} };
+
+    async function bucle() {
+      const mio = ++turno;
+      sonando = true; pintar();
+      while (i < cola.length) {
+        api.marcar(true);
+        for (const t of trozos(cola[i].texto)) {
+          let bien = true;
+          try { bien = nativo() ? await decirNativo(t) : await decirWeb(t); } catch { bien = false; }
+          if (mio !== turno) return;
+          if (!bien) { sonando = false; pintar(); toast('Tu dispositivo no tiene una voz en español instalada'); return; }
+        }
+        i++;
+      }
+      api.cerrar();
+    }
+
+    api.reproducir = (partes, t, id) => { callar(); cola = partes.filter((p) => p.texto); i = 0; titulo = t; idNota = id; if (cola.length) bucle(); };
+    api.alternar = () => { if (sonando) { callar(); sonando = false; pintar(); } else if (cola.length) { callar(); bucle(); } };
+    api.saltar = (d) => { if (!cola.length) return; callar(); i = Math.max(0, Math.min(cola.length - 1, i + d)); bucle(); };
+    api.ritmo = () => {
+      const r = [0.9, 1, 1.15, 1.3, 1.5], k = r.indexOf(estado.ajustes.velocidad);
+      estado.ajustes.velocidad = r[(k + 1) % r.length] || 1; guardarAjustes();
+      if (sonando) { callar(); bucle(); } else pintar();
+    };
+    api.cerrar = () => { callar(); cola = []; sonando = false; idNota = null; pintar(); api.marcar(); };
+    api.marcar = (seguir = false) => {
+      $$('.hablando').forEach((x) => x.classList.remove('hablando'));
+      if (!cola.length || !lector.nota || lector.nota.id !== idNota || cola[i]?.i == null) return;
+      const el = $(`#lecCuerpo [data-i="${cola[i].i}"]`);
+      if (!el) return;
+      el.classList.add('hablando');
+      if (seguir) { const c = el.getBoundingClientRect(), alto = window.innerHeight; if (c.top < 90 || c.bottom > alto - 150) el.scrollIntoView({ block: 'center', behavior: calma.matches ? 'auto' : 'smooth' }); }
+    };
+    function pintar() {
+      const el = $('#voz');
+      el.hidden = !cola.length;
+      document.body.classList.toggle('con-voz', !!cola.length);
+      if (!cola.length) { el.innerHTML = ''; return; }
+      el.innerHTML = `<span class="voz-txt">${esc(titulo)}</span>
+        <button class="mono" data-voz="ritmo" aria-label="Velocidad">${String(estado.ajustes.velocidad).replace('.', ',')}×</button>
+        <button class="icono" data-voz="antes" aria-label="Párrafo anterior">${icono('antes')}</button>
+        <button class="icono principal" data-voz="alternar" aria-label="${sonando ? 'Pausar' : 'Reproducir'}">${icono(sonando ? 'pausa' : 'play')}</button>
+        <button class="icono" data-voz="despues" aria-label="Párrafo siguiente">${icono('despues')}</button>
+        <button class="icono" data-voz="cerrar" aria-label="Cerrar reproductor">${icono('cerrar')}</button>`;
+    }
+    if (web) web.getVoices();
+    return api;
+  })();
+
+  function escucharNota() {
+    const n = lector.nota, art = lector.art;
+    if (!n) return;
+    const partes = [{ texto: n.titulo + '.' }];
+    if (art && !(art.idioma === 'en' && necesitaTraduccion(art))) {
+      art.bloques.forEach((b, i) => { if (TIPOS_TEXTO.has(b.t) && b.t !== 'cap') partes.push({ texto: art.idioma === 'en' ? art.tr[i] : b.x, i }); });
+    } else {
+      partes.push({ texto: n.resumen || '' });
+      if (art) toast(enCurso.has(n.id) ? 'Falta terminar la traducción. Escuchas el resumen.' : 'Falta traducir el texto. Escuchas el resumen.');
+    }
+    Voz.reproducir(partes, n.titulo, n.id);
+  }
+  function escucharTop() {
+    const top = topDelDia();
+    const partes = [{ texto: `Radar, ${fechaLarga(estado.datos.fecha)}. Lo más importante de hoy.` }];
+    top.forEach((r) => partes.push({ texto: `${r.n.titulo}. ${r.n.resumen || ''} ${r.porque || ''}` }));
+    Voz.reproducir(partes, 'Lo más importante de hoy', null);
+  }
+
+  // ================= GUARDAR Y COMPARTIR =================
+  async function alternarGuardado(id, { deshacer = true } = {}) {
+    if (estado.guardados.has(id)) {
+      const n = estado.guardados.get(id);
+      estado.guardados.delete(id);
+      await Repo.quitar(id);
+      if (deshacer) toast('Quitada de guardados', async () => { estado.guardados.set(id, n); await Repo.guardar(n); tras(id); }, 'Deshacer');
+    } else {
+      const base = buscarNota(id);
+      if (!base) return;
+      const { leidoEn, abierta, bloque, avance, ...nota } = base;
+      const n = { ...nota, guardadoEn: Date.now() };
+      estado.guardados.set(id, n);
+      await Repo.guardar(n);
+      precargarImagen(n.imagen);
+      toast('Guardada');
+      cargarArticulo(n, { traducirAhora: !!estado.ajustes.groqKey })
+        .then(() => { if (estado.vista === 'guardados') render({ conservar: true }); })
+        .catch(() => { if (!esLectorDe(id)) toast(`Guardada con el resumen. ${n.fuente} no permite descargar el texto.`); });
+    }
+    tras(id);
+  }
+  function tras(id) {
+    if (estado.vista === 'guardados') render({ conservar: true }); else refrescarFilas(id);
+    if (esLectorDe(id)) pintarBarra();
+  }
+
   async function compartir(id) {
     const n = buscarNota(id);
     if (!n) return;
-    const texto = `${n.titulo}\n\n${n.resumen || ''}\n\nVía Radar · ${n.fuente}`;
+    const texto = `${n.titulo}\n\n${n.resumen || ''}`.trim();
     try {
-      const SharePlugin = NATIVO && window.Capacitor.Plugins && window.Capacitor.Plugins.Share;
-      if (SharePlugin) await SharePlugin.share({ title: n.titulo, text: texto, url: n.url, dialogTitle: 'Compartir noticia' });
+      const S = PLUGINS().Share;
+      if (S) await S.share({ title: n.titulo, text: texto, url: n.url, dialogTitle: 'Compartir noticia' });
       else if (navigator.share) await navigator.share({ title: n.titulo, text: texto, url: n.url });
-      else { await navigator.clipboard.writeText(`${texto}\n${n.url}`); toast('Copiado al portapapeles'); }
+      else { await navigator.clipboard.writeText(`${texto}\n${n.url}`); toast('Enlace copiado'); }
     } catch {}
   }
 
   // ================= AJUSTES =================
-  function abrirHoja(html) {
-    $('#hojaContenido').innerHTML = html;
+  const TEMAS = [['noche', 'Noche'], ['grafito', 'Grafito'], ['claro', 'Día'], ['auto', 'Automático']];
+  const temaReal = () => (estado.ajustes.tema === 'auto' ? (window.matchMedia('(prefers-color-scheme: light)').matches ? 'claro' : 'noche') : estado.ajustes.tema || 'noche');
+  function aplicarApariencia() {
+    const t = temaReal(), raiz = document.documentElement;
+    raiz.dataset.tema = t;
+    raiz.style.setProperty('--escala', estado.ajustes.escala || 1);
+    raiz.style.setProperty('--lectura', LETRAS[estado.ajustes.letra] || LETRAS.serif);
+    raiz.classList.toggle('ios-app', !!navigator.standalone);
+    $('meta[name="theme-color"]').content = getComputedStyle(raiz).getPropertyValue('--fondo').trim();
+    const estilo = { style: t === 'claro' ? 'LIGHT' : 'DARK' }, P = PLUGINS();
+    try { P.SystemBars?.setStyle(estilo)?.catch?.(() => {}); P.StatusBar?.setStyle(estilo)?.catch?.(() => {}); } catch {}
+    Alcance.tema();
+  }
+  const guardarAjustes = () => Repo.set('ajustes', estado.ajustes);
+
+  const interruptor = (clave, valor, etiqueta) => `<button class="interruptor" role="switch" aria-checked="${!!valor}" data-ajuste="${esc(clave)}" aria-label="${esc(etiqueta)}"></button>`;
+  const segmento = (clave, opciones, valor) => `<div class="segmentos" role="group">${opciones.map(([v, t]) => `<button data-opcion="${clave}" data-valor="${esc(v)}" aria-pressed="${String(v) === String(valor)}">${t}</button>`).join('')}</div>`;
+  const claveHtml = () => `<label class="campo"><span>Clave de Groq</span><small>Traduce las noticias en inglés y saca los puntos clave. Es gratuita, se crea en console.groq.com y queda solo en este dispositivo.</small>
+      <span class="con-boton"><input id="inKey" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="gsk_…" value="${esc(estado.ajustes.groqKey)}"><button class="icono" data-accion="verclave" aria-label="Mostrar u ocultar la clave">${icono('ojo')}</button></span></label>
+      <button class="boton" data-accion="probarclave"><span>Probar clave</span></button>`;
+  const letraHtml = () => {
+    const a = estado.ajustes;
+    return `<div class="linea"><span>Tamaño</span><div class="pasos"><button data-paso="-1" aria-label="Letra más chica">A</button><output class="mono" id="outEscala">${Math.round(a.escala * 100)} %</output><button data-paso="1" class="mayor" aria-label="Letra más grande">A</button></div></div>
+      <div class="linea"><span>Letra</span>${segmento('letra', [['serif', 'Con serifa'], ['sans', 'Sin serifa']], a.letra)}</div>
+      <div class="linea alta"><span>Fondo</span>${segmento('tema', TEMAS, a.tema)}</div>`;
+  };
+
+  function vistaAjustes() {
+    const d = estado.datos, a = estado.ajustes, fuentes = d?.fuentes || [];
+    const enLista = MODELOS.some(([m]) => m === a.modelo);
+    return `<header class="cab"><div><h1>Ajustes</h1></div></header>
+      <section class="grupo"><h2>Traducción</h2>${claveHtml()}
+        <label class="campo"><span>Modelo</span>
+          <select id="inModelo">${MODELOS.map(([m, t]) => `<option value="${m}" ${a.modelo === m ? 'selected' : ''}>${t}</option>`).join('')}<option value="__otro" ${enLista ? '' : 'selected'}>Otro modelo de Groq</option></select>
+          <input id="inModeloOtro" ${enLista ? 'hidden' : ''} placeholder="Identificador del modelo" value="${enLista ? '' : esc(a.modelo)}" autocapitalize="off" spellcheck="false"></label>
+        <div class="linea"><span>Traducir al abrir<small>Apagado, la noticia abre en inglés y traduces con un toque.</small></span>${interruptor('autoTraducir', a.autoTraducir, 'Traducir al abrir')}</div>
+      </section>
+      <section class="grupo"><h2>Lectura</h2>${letraHtml()}
+        <div class="linea"><span>Vibración<small>Al tocar botones, recorrer el radar y escribir.</small></span>${interruptor('vibrar', a.vibrar, 'Vibración')}</div>
+      </section>
+      <section class="grupo"><h2>Fuentes</h2><p class="nota">Apaga las que no quieras ver.</p>
+        <ul class="fuentes">${fuentes.map((f) => {
+          const oculta = a.ocultas.includes(f.nombre);
+          const est = !f.ok ? 'Sin respuesta en la última búsqueda' : fuenteBloqueada(f.nombre) ? 'Solo el resumen' : `${plural(f.n, 'noticia', 'noticias')}${f.idioma === 'en' ? ', traducidas del inglés' : ''}`;
+          return `<li class="linea"><span>${esc(f.nombre)}<small class="${f.ok ? '' : 'mal'}">${est}</small></span>${interruptor('fuente:' + f.nombre, !oculta, f.nombre)}</li>`;
+        }).join('')}</ul>
+        <div class="linea"><span>Volver a intentar el texto completo<small>Borra lo aprendido sobre las fuentes que lo bloquean.</small></span><button class="boton" data-accion="desbloquear"><span>Reiniciar</span></button></div>
+      </section>
+      <section class="grupo"><h2>En este dispositivo</h2>
+        <div class="linea"><span>Noticias descargadas<small id="espacio">${plural(estado.descargados.size, 'noticia', 'noticias')} con texto completo</small></span><button class="boton" data-accion="limpiar"><span>Borrar</span></button></div>
+        <div class="linea"><span>Historial de lectura<small>Las guardadas no se tocan.</small></span><button class="boton" data-accion="borrarhistorial"><span>Borrar</span></button></div>
+        ${NATIVO ? '' : `<label class="campo"><span>Proxy propio</span><small>Opcional. Sin él, la versión web descarga los artículos con el lector Jina.</small><input id="inProxy" type="url" autocapitalize="off" spellcheck="false" placeholder="https://radar-proxy.tu-usuario.workers.dev/?k=…" value="${esc(a.proxy)}"></label>`}
+        <div class="linea"><span>Radar ${esc(CONFIG.version || '2.0.0')}<small>${d ? `Noticias de las ${esc(horaCorta(d.generado))}. Se buscan cada 3 horas.` : 'Sin datos todavía'}</small></span><button class="boton" data-accion="recargar"><span>Reabrir</span></button></div>
+      </section>`;
+  }
+  async function medirEspacio() {
+    try {
+      const { usage } = await navigator.storage.estimate();
+      const el = $('#espacio');
+      if (el && usage) el.textContent = `${plural(estado.descargados.size, 'noticia', 'noticias')} con texto completo, ${(usage / 1048576).toFixed(1).replace('.', ',')} MB`;
+    } catch {}
+  }
+
+  function abrirHoja(titulo, html) {
+    $('#hojaPanel').innerHTML = `<header><h2>${esc(titulo)}</h2><button class="icono" data-cerrar aria-label="Cerrar">${icono('cerrar')}</button></header>${html}`;
+    $('#hojaPanel').setAttribute('aria-label', titulo);
     abrirCapa('hoja');
   }
-
-  function abrirAjustes() {
-    const d = estado.datos;
-    const a = estado.ajustes;
-    const fuentes = d?.fuentes || [];
-    const okN = fuentes.filter((f) => f.ok).length;
-    const escalas = [[0.9, 'A−'], [1, 'A'], [1.12, 'A+'], [1.25, 'A++']];
-    const enLista = MODELOS.some(([m]) => m === a.modelo);
-    abrirHoja(`<h2 class="rotulo" style="margin-top:4px">Lectura completa</h2>
-      <label class="campo"><span>Clave de Groq <small>Traduce los artículos en inglés. Se guarda solo en este dispositivo.</small></span>
-        <div class="fila"><input id="inKey" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="gsk_…" value="${esc(a.groqKey)}">
-        <button class="boton" data-accion="verclave" aria-label="Mostrar clave">👁</button></div></label>
-      <label class="campo"><span>Modelo de traducción</span>
-        <select id="inModelo">${MODELOS.map(([m, t]) => `<option value="${m}" ${a.modelo === m ? 'selected' : ''}>${t}</option>`).join('')}
-        <option value="__otro" ${enLista ? '' : 'selected'}>Otro (escribir)…</option></select>
-        <input id="inModeloOtro" ${enLista ? 'hidden' : ''} placeholder="id del modelo en Groq" value="${enLista ? '' : esc(a.modelo)}" autocapitalize="off" spellcheck="false"></label>
-      <div class="fila-botones"><button class="boton" data-accion="probarclave">Probar clave</button></div>
-      <div class="ajuste"><div>Traducir al abrir<small>Si lo apagas, el artículo abre en inglés y traduces con un toque</small></div>
-        <button class="interruptor" role="switch" aria-checked="${a.autoTraducir}" data-ajuste="autoTraducir" aria-label="Traducir al abrir"></button></div>
-      ${NATIVO ? '' : `<label class="campo"><span>Proxy para la versión web <small>Opcional. Sin proxy, la versión web usa el lector externo Jina. Con tu propio Worker de Cloudflare (ver README) descargas directo.</small></span>
-        <input id="inProxy" type="url" autocapitalize="off" spellcheck="false" placeholder="https://radar-proxy.tu-usuario.workers.dev/?k=…" value="${esc(a.proxy)}"></label>`}
-
-      <h2 class="rotulo" style="margin-top:22px">Pantalla</h2>
-      <div class="ajuste"><div>Vibración al tocar<small>Respuesta háptica en botones, tarjetas y al escribir</small></div>
-        <button class="interruptor" role="switch" aria-checked="${a.vibrar}" data-ajuste="vibrar" aria-label="Vibración"></button></div>
-      <div class="ajuste"><div>Tamaño de letra</div>
-        <div class="segmentos">${escalas.map(([v, t]) => `<button data-escala="${v}" class="${a.escala === v ? 'activa' : ''}">${t}</button>`).join('')}</div></div>
-      <div class="ajuste"><div>Artículos descargados<small>Libera espacio. Los guardados se conservan.</small></div>
-        <button class="boton" data-accion="limpiar">Limpiar</button></div>
-      <div class="ajuste"><div>Buscar versión nueva<small>${NATIVO ? 'Versión APK: las noticias se actualizan solas' : 'Recarga la app para aplicar cambios'}</small></div>
-        <button class="boton" data-accion="recargar">Recargar</button></div>
-
-      <h2 class="rotulo" style="margin-top:20px">Fuentes <small>${okN}/${fuentes.length} respondieron</small></h2>
-      <ul class="fuentes">${fuentes.map((f) => `<li><span>${esc(f.nombre)} <span style="opacity:.6">${esc((f.idioma || '').toUpperCase())}</span></span>` +
-        `<span class="${f.ok ? 'ok' : 'ko'}" title="${esc(f.error || '')}">${fuenteBloqueada(f.nombre) ? '<span class="solo-resumen">solo resumen</span> ' : ''}${f.ok ? `✓ ${f.n}` : '✗ falló'}</span></li>`).join('')}</ul>
-      <div class="ajuste"><div>Reiniciar fuentes bloqueadas<small>Vuelve a intentar el texto completo en todas las fuentes</small></div>
-        <button class="boton" data-accion="desbloquear">Reiniciar</button></div>
-      <div class="pie">
-        ${d ? `Generado: ${esc(new Date(d.generado).toLocaleString('es-PE'))}<br>` : ''}
-        ${d?.totales ? `Notas: ${d.totales.notas} · traducidas: ${d.totales.traducidas}${d.totales.pendientes ? ` · en cola: ${d.totales.pendientes}` : ''}<br>` : ''}
-        Radar v${esc(CONFIG.version || '1.1.0')} · ${NATIVO ? 'Android' : 'PWA'} · noticias cada 3 h
-      </div>`);
+  const abrirClave = () => abrirHoja('Traducir al español', claveHtml());
+  const abrirLetra = () => abrirHoja('Texto', letraHtml());
+  function abrirFuentes() {
+    const c = new Map();
+    visibles().forEach((n) => c.set(n.fuente, (c.get(n.fuente) || 0) + 1));
+    abrirHoja('Fuente', `<div class="opciones"><button data-fuente="" aria-pressed="${!estado.filtro.fuente}">Todas<span class="mono">${visibles().length}</span></button>${[...c].sort((a, b) => a[0].localeCompare(b[0], 'es')).map(([f, n]) => `<button data-fuente="${esc(f)}" aria-pressed="${estado.filtro.fuente === f}">${esc(f)}<span class="mono">${n}</span></button>`).join('')}</div>`);
+  }
+  function alCerrarHoja() {
+    if (!lector.nota) return;
+    if (lector.art && necesitaTraduccion(lector.art) && estado.ajustes.groqKey && !enCurso.has(lector.nota.id) && estado.ajustes.autoTraducir) iniciarTraduccion();
+    else if (lector.error && lector.error.tipo !== 'bloqueo') cargarEnLector();
   }
 
-  function leerCamposAjustes() {
-    const k = $('#inKey'); if (k) estado.ajustes.groqKey = k.value.trim();
+  function leerCampos() {
+    const k = $$('#inKey').pop(); if (k) estado.ajustes.groqKey = k.value.trim();
     const sel = $('#inModelo'), otro = $('#inModeloOtro');
     if (sel) estado.ajustes.modelo = sel.value === '__otro' ? (otro.value.trim() || MODELOS[0][0]) : sel.value;
     const px = $('#inProxy'); if (px) estado.ajustes.proxy = px.value.trim();
+    guardarAjustes();
   }
 
-  function alCerrarHoja() {
-    // si el lector quedó abierto esperando la clave, traduce al volver
-    if (!lector.nota) return;
-    if (lector.art && necesitaTraduccion(lector.art) && estado.ajustes.groqKey && !enCurso.has(lector.nota.id) && estado.ajustes.autoTraducir) iniciarTraduccion();
-    else if (lector.error) cargarEnLector();
-    else pintarLector();
-  }
+  // ================= ACCIONES =================
+  const ACCIONES = {
+    refrescar: () => descargar(),
+    vertodas: () => { estado.filtro = { cat: '', q: '', sinLeer: false, fuente: '' }; irA('explorar'); },
+    vernuevas: () => { estado.filtro = { cat: 'nuevas', q: '', sinLeer: false, fuente: '' }; irA('explorar'); },
+    oirtop: escucharTop,
+    bajartop: () => descargarPaquete(topDelDia().map((r) => r.n), 'bajartop'),
+    bajarguardadas: () => descargarPaquete([...estado.guardados.values()], 'bajarguardadas'),
+    sinleer: () => { estado.filtro.sinLeer = !estado.filtro.sinLeer; pintarResultados(); },
+    filtrofuente: abrirFuentes,
+    limpiarbusca: () => { estado.filtro.q = ''; const b = $('#busca'); b.value = ''; b.focus(); pintarResultados(); },
+    quitarfiltros: () => { estado.filtro = { cat: '', q: '', sinLeer: false, fuente: '' }; const b = $('#busca'); if (b) b.value = ''; pintarResultados(); },
+    pista: () => { localStorageSeguro('gestos', '1'); $('#pista')?.remove(); },
+    recargar: () => location.reload(),
+    verclave: () => { const k = $$('#inKey').pop(); k.type = k.type === 'password' ? 'text' : 'password'; },
+    desbloquear: async () => { estado.lecturaFuentes = {}; await Repo.set('lecturaFuentes', {}); toast('Se volverá a intentar con todas las fuentes'); render({ conservar: false }); },
+    borrarhistorial: async () => { estado.historial.clear(); await Repo.vaciarHistorial(); toast('Historial borrado'); Alcance.repintar(); },
+    limpiar: async () => {
+      let n = 0;
+      for (const id of await Repo.idsArticulos()) if (!estado.guardados.has(id)) { await Repo.borrarArticulo(id); n++; }
+      toast(`${plural(n, 'noticia borrada', 'noticias borradas')} de este dispositivo`); medirEspacio();
+    },
+    probarclave: async (b) => {
+      leerCampos();
+      const t = $('span', b); b.disabled = true; t.textContent = 'Probando';
+      try { await groq('Responde solo JSON.', 'Traduce al español el arreglo ["Hello world"] y responde {"t":["..."]}', { maxTokens: 300 }); toast('La clave funciona'); if (capas.includes('hoja')) cerrarCapa('hoja'); } catch (e) { toast(e.message); }
+      b.disabled = false; t.textContent = 'Probar clave';
+    },
+  };
+  const LECTOR = {
+    cerrar: () => cerrarCapa('lector'),
+    idioma: () => { lector.modo = lector.modo === 'es' ? 'en' : 'es'; pintarLector(); },
+    texto: abrirLetra,
+    clave: abrirClave,
+    traducir: iniciarTraduccion,
+    forzar: () => cargarEnLector(true),
+    escuchar: escucharNota,
+    puntos: alternarPuntos,
+  };
 
-  function aplicarEscala() { document.documentElement.style.setProperty('--escala', estado.ajustes.escala); }
-  const guardarAjustes = () => Repo.set('ajustes', estado.ajustes);
+  function elegirOpcion(b) {
+    const { opcion, valor } = b.dataset;
+    estado.ajustes[opcion] = valor; guardarAjustes(); aplicarApariencia();
+    $$(`[data-opcion="${opcion}"]`).forEach((x) => x.setAttribute('aria-pressed', x.dataset.valor === valor));
+  }
+  function cambiarEscala(d) {
+    const e = Math.round((estado.ajustes.escala + d * 0.1) * 10) / 10;
+    estado.ajustes.escala = Math.max(0.8, Math.min(1.6, e)); guardarAjustes(); aplicarApariencia();
+    $$('#outEscala').forEach((o) => { o.textContent = `${Math.round(estado.ajustes.escala * 100)} %`; });
+  }
+  function alternarAjuste(b) {
+    const k = b.dataset.ajuste, si = b.getAttribute('aria-checked') !== 'true';
+    if (k.startsWith('fuente:')) {
+      const f = k.slice(7);
+      estado.ajustes.ocultas = si ? estado.ajustes.ocultas.filter((x) => x !== f) : [...estado.ajustes.ocultas, f];
+    } else estado.ajustes[k] = si;
+    b.setAttribute('aria-checked', si); guardarAjustes();
+    if (k === 'vibrar' && si) tic(20);
+  }
 
   // ================= EVENTOS =================
-  document.addEventListener('click', async (e) => {
+  let finGesto = 0;
+  document.addEventListener('click', (e) => {
     const t = e.target;
-    if (t.closest('button, a, .nota, .resumen li')) tic();
+    const tocable = t.closest('button, a');
+    if (tocable && !t.closest('#alcance')) tic();
+    if (Date.now() - finGesto < 350 && t.closest('.fila')) { e.preventDefault(); return; }
 
     if (t.closest('[data-cerrar]')) return cerrarCapa('hoja');
-    const tab = t.closest('#tabs button');
-    if (tab) return irA(tab.dataset.vista);
-    const ir = t.closest('[data-ir]');
-    if (ir) return irA(ir.dataset.ir);
-    const g = t.closest('[data-guardar]');
-    if (g) return alternarGuardado(g.dataset.guardar);
-    const c = t.closest('[data-compartir]');
-    if (c) return compartir(c.dataset.compartir);
-
-    const accLector = t.closest('[data-lector]');
-    if (accLector) {
-      const a = accLector.dataset.lector;
-      if (a === 'cerrar') return cerrarCapa('lector');
-      if (a === 'idioma') { lector.modo = lector.modo === 'es' ? 'en' : 'es'; return pintarLector(); }
-      if (a === 'ajustes') return abrirAjustes();
-      if (a === 'traducir') return iniciarTraduccion();
-      if (a === 'reintentar') return cargarEnLector();
-      if (a === 'forzar') return cargarEnLector(true);
+    let b;
+    if ((b = t.closest('#nav button'))) return irA(b.dataset.vista);
+    if ((b = t.closest('[data-accion]'))) return ACCIONES[b.dataset.accion]?.(b);
+    if ((b = t.closest('[data-lector]'))) return LECTOR[b.dataset.lector]?.(b);
+    if ((b = t.closest('[data-voz]'))) { const v = b.dataset.voz; return v === 'antes' ? Voz.saltar(-1) : v === 'despues' ? Voz.saltar(1) : Voz[v](); }
+    if ((b = t.closest('[data-guardar]'))) return alternarGuardado(b.dataset.guardar);
+    if ((b = t.closest('[data-compartir]'))) return compartir(b.dataset.compartir);
+    if ((b = t.closest('[data-ajuste]'))) return alternarAjuste(b);
+    if ((b = t.closest('[data-opcion]'))) return elegirOpcion(b);
+    if ((b = t.closest('[data-paso]'))) return cambiarEscala(Number(b.dataset.paso));
+    if ((b = t.closest('[data-sector]'))) { estado.filtro = { cat: b.dataset.sector, q: '', sinLeer: false, fuente: '' }; return irA('explorar'); }
+    if ((b = t.closest('[data-cat]'))) { estado.filtro.cat = b.dataset.cat; $('#panel').scrollTop = 0; return pintarResultados(); }
+    if ((b = t.closest('[data-fuente]'))) { estado.filtro.fuente = b.dataset.fuente; cerrarCapa('hoja'); return pintarResultados(); }
+    if ((b = t.closest('[data-tabg]'))) { estado.tabGuardados = b.dataset.tabg; return render(); }
+    if ((b = t.closest('[data-seguir]'))) { e.preventDefault(); return abrirLector(b.dataset.seguir, visibles().map((n) => n.id)); }
+    if ((b = t.closest('#eco'))) { e.preventDefault(); if (b.dataset.id) abrirLector(b.dataset.id, visibles().map((n) => n.id)); return; }
+    if ((b = t.closest('.fila'))) {
+      if (e.metaKey || e.ctrlKey) return;
+      e.preventDefault();
+      abrirLector(b.dataset.id, b.closest('#lector') ? null : $$('#panel .fila').map((f) => f.dataset.id));
     }
-
-    const aj = t.closest('[data-ajuste]');
-    if (aj) {
-      const k = aj.dataset.ajuste;
-      estado.ajustes[k] = !estado.ajustes[k];
-      aj.setAttribute('aria-checked', estado.ajustes[k]);
-      guardarAjustes();
-      if (k === 'vibrar' && estado.ajustes.vibrar) tic(20);
-      return;
-    }
-    const es = t.closest('[data-escala]');
-    if (es) {
-      estado.ajustes.escala = Number(es.dataset.escala);
-      aplicarEscala(); guardarAjustes();
-      es.parentNode.querySelectorAll('button').forEach((b) => b.classList.toggle('activa', b === es));
-      return;
-    }
-    const acc = t.closest('[data-accion]');
-    if (acc) {
-      const a = acc.dataset.accion;
-      if (a === 'recargar') return location.reload();
-      if (a === 'verclave') { const k = $('#inKey'); k.type = k.type === 'password' ? 'text' : 'password'; return; }
-      if (a === 'probarclave') {
-        leerCamposAjustes(); guardarAjustes();
-        acc.disabled = true; acc.textContent = 'Probando…';
-        try {
-          const { modelo } = await groq('Responde solo JSON.', '{"t":["Hello world"]} -> traduce al español y responde {"t":["..."]}', { maxTokens: 300 });
-          toast(`Clave correcta · ${modelo}`);
-        } catch (err) { toast(err.message); }
-        acc.disabled = false; acc.textContent = 'Probar clave';
-        return;
-      }
-      if (a === 'desbloquear') { estado.lecturaFuentes = {}; await Repo.set('lecturaFuentes', {}); toast('Listo: se volverá a intentar en todas las fuentes'); return abrirAjustes(); }
-      if (a === 'limpiar') {
-        const todos = await Repo.articulos();
-        let n = 0;
-        for (const x of todos) if (!estado.guardados.has(x.id)) { await Repo.borrarArticulo(x.id); n++; }
-        toast(`${n} artículos borrados`);
-        return;
-      }
-    }
-    if (t.closest('a')) return; // enlaces externos siguen su curso
-    const nota = t.closest('[data-id]');
-    if (nota && !t.closest('#lector') && !t.closest('#hoja')) return abrirLector(nota.dataset.id);
   });
 
-  // campos de ajustes: vibración al escribir y guardado
+  // imágenes que no cargan: se quita el hueco
+  document.addEventListener('error', (e) => {
+    const im = e.target;
+    if (im.tagName !== 'IMG') return;
+    const f = im.closest('.fila');
+    if (f && im.closest('.fila-img')) { im.closest('.fila-img').remove(); f.classList.remove('grande'); } else if (im.closest('.lec-fig')) im.closest('.lec-fig').remove(); else if (im.classList.contains('lec-foto')) im.remove();
+  }, true);
+
+  let buscaT;
   document.addEventListener('input', (e) => {
-    if (e.target.matches('input, textarea')) tic(4);
-    if (e.target.id === 'inModelo') $('#inModeloOtro').hidden = e.target.value !== '__otro';
-    if (e.target.closest('#hoja')) { leerCamposAjustes(); guardarAjustes(); }
+    const t = e.target;
+    if (t.matches('input, textarea')) tic(4);
+    if (t.id === 'busca') { estado.filtro.q = t.value; clearTimeout(buscaT); buscaT = setTimeout(() => { pintarResultados(); $('#panel').scrollTop = 0; }, 120); return; }
+    if (t.id === 'inModelo') $('#inModeloOtro').hidden = t.value !== '__otro';
+    if (/^in(Key|Modelo|ModeloOtro|Proxy)$/.test(t.id)) leerCampos();
   });
-  document.addEventListener('change', (e) => {
-    if (e.target.closest('#hoja')) { leerCamposAjustes(); guardarAjustes(); }
+  document.addEventListener('keydown', (e) => {
+    if (e.target.matches('input, select, textarea')) { if (e.key === 'Enter' || e.key === 'Escape') e.target.blur(); return; }
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.key === 'Escape') { if (capas.length) cerrarCapa(); return; }
+    const k = e.key.toLowerCase(), id = lector.nota?.id;
+    if (k === 'j' || k === 'k') {
+      if (!id && estado.cola.length === 0) estado.cola = $$('#panel .fila').map((f) => f.dataset.id);
+      const n = id ? siguienteDe(id, k === 'j' ? 1 : -1) : buscarNota(estado.cola[0]);
+      if (n) { abrirLector(n.id); $(`#panel .fila[data-id="${n.id}"]`)?.scrollIntoView({ block: 'nearest' }); }
+    } else if (k === 's' && id) alternarGuardado(id);
+    else if (k === 'l' && id) { if (Voz.activa()) Voz.alternar(); else if (Voz.hay()) escucharNota(); } else if (k === 'r') descargar();
+    else if (k === '/') { e.preventDefault(); if (estado.vista !== 'explorar') irA('explorar'); $('#busca')?.focus(); }
   });
 
-  $('#btnRefrescar').addEventListener('click', () => descargar());
-  $('#btnAjustes').addEventListener('click', abrirAjustes);
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') cerrarCapa(); });
-  window.addEventListener('online', () => { renderEstado(); descargar({ silencioso: true }); });
-  window.addEventListener('offline', () => { renderEstado(); toast('Sin conexión: modo offline'); });
+  // ---------- gestos: deslizar una noticia ----------
+  (() => {
+    const panel = $('#panel');
+    let g = null;
+    panel.addEventListener('pointerdown', (e) => {
+      if (e.pointerType === 'mouse') return;
+      const f = e.target.closest('.fila');
+      if (f) g = { f, c: $('.fila-cuerpo', f), x: e.clientX, y: e.clientY, dx: 0, activo: false, listo: false };
+    });
+    panel.addEventListener('pointermove', (e) => {
+      if (!g) return;
+      const dx = e.clientX - g.x, dy = e.clientY - g.y;
+      if (!g.activo) {
+        if (Math.abs(dy) > 12 && Math.abs(dy) > Math.abs(dx)) { g = null; return; }
+        if (Math.abs(dx) < 14 || Math.abs(dx) < Math.abs(dy) * 1.4) return;
+        g.activo = true; g.f.classList.add('deslizando');
+        try { g.f.setPointerCapture(e.pointerId); } catch {}
+      }
+      const m = 116; g.dx = Math.abs(dx) > m ? Math.sign(dx) * (m + (Math.abs(dx) - m) * 0.25) : dx;
+      g.c.style.transform = `translateX(${g.dx}px)`;
+      g.f.dataset.lado = g.dx > 0 ? 'guardar' : 'leida';
+      const listo = Math.abs(g.dx) > 84;
+      if (listo !== g.listo) { g.listo = listo; g.f.classList.toggle('listo', listo); if (listo) tic(14); }
+    });
+    const soltar = (e) => {
+      if (!g) return;
+      const { f, c, dx, activo, listo } = g; g = null;
+      if (!activo) return;
+      finGesto = Date.now();
+      c.style.transform = ''; f.classList.remove('deslizando', 'listo');
+      if (listo && e.type === 'pointerup') {
+        localStorageSeguro('gestos', '1');
+        if (dx > 0) alternarGuardado(f.dataset.id);
+        else { const id = f.dataset.id, si = !leida(id); marcarLeida(id, si); toast(si ? 'Marcada como leída' : 'Marcada como no leída', () => marcarLeida(id, !si), 'Deshacer'); }
+      }
+    };
+    panel.addEventListener('pointerup', soltar);
+    panel.addEventListener('pointercancel', soltar);
+
+    // tirar hacia abajo para actualizar
+    let t = null; const v = $('#vista'), aviso = $('#tirar');
+    panel.addEventListener('touchstart', (e) => { t = panel.scrollTop <= 0 && e.touches.length === 1 && estado.vista !== 'ajustes' && !e.target.closest('#alcance, .efem') ? { y: e.touches[0].clientY, x: e.touches[0].clientX, d: 0 } : null; }, { passive: true });
+    panel.addEventListener('touchmove', (e) => {
+      if (!t) return;
+      const d = e.touches[0].clientY - t.y;
+      if (d <= 0 || panel.scrollTop > 0 || Math.abs(e.touches[0].clientX - t.x) > d) { if (t.d) { v.style.transform = ''; aviso.className = 'tirar'; } t.d = 0; return; }
+      t.d = Math.min(110, d * 0.45);
+      v.style.transform = `translateY(${t.d}px)`;
+      const listo = t.d > 62;
+      if (listo && !aviso.classList.contains('listo')) tic(12);
+      aviso.className = `tirar visible${listo ? ' listo' : ''}`;
+      $('span', aviso).textContent = listo ? 'Suelta para actualizar' : 'Tira para actualizar';
+    }, { passive: true });
+    const fin = () => { if (!t) return; const listo = t.d > 62; t = null; v.classList.add('volviendo'); v.style.transform = ''; aviso.className = 'tirar'; setTimeout(() => v.classList.remove('volviendo'), 260); if (listo) descargar(); };
+    panel.addEventListener('touchend', fin); panel.addEventListener('touchcancel', fin);
+  })();
+
+  let avanceRaf = 0;
+  $('#lector').addEventListener('scroll', () => {
+    if (!avanceRaf) avanceRaf = requestAnimationFrame(() => { avanceRaf = 0; medirAvance(); });
+    clearTimeout(marcaAvance); marcaAvance = setTimeout(guardarPosicion, 700);
+  }, { passive: true });
+
+  window.addEventListener('online', () => descargar({ silencioso: true }));
+  window.addEventListener('offline', () => toast('Sin conexión. Puedes leer lo descargado.'));
+  ancho.addEventListener('change', () => { if (!lector.nota) { $('#lector').hidden = !ancho.matches; if (ancho.matches) pintarLectorVacio(); } else pintarBarra(); });
+  window.matchMedia('(prefers-color-scheme: light)').addEventListener('change', () => { if (estado.ajustes.tema === 'auto') aplicarApariencia(); });
+  let ocultaDesde = 0;
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && Date.now() - estado.ultimaDescarga > REFRESCO_AUTO_MS) descargar({ silencioso: true });
-    if (document.visibilityState === 'hidden' && estado.datos) Repo.set('ultimaVisita', Date.now());
+    if (document.visibilityState === 'hidden') { ocultaDesde = Date.now(); guardarPosicion(); if (estado.datos) Repo.set('ultimaVisita', ocultaDesde); return; }
+    if (Date.now() - estado.ultimaDescarga > REFRESCO_AUTO_MS) { if (ocultaDesde) estado.ultimaVisita = ocultaDesde; descargar({ silencioso: true }); }
   });
 
-  // ---------- service worker (solo PWA web) ----------
+  // ---------- service worker (solo en la web; el APK ya lleva la app adentro) ----------
   if (!NATIVO && 'serviceWorker' in navigator && location.protocol !== 'file:') {
     window.addEventListener('load', () => {
       navigator.serviceWorker.register('sw.js').then((reg) => {
         reg.addEventListener('updatefound', () => {
           const nuevo = reg.installing;
           nuevo && nuevo.addEventListener('statechange', () => {
-            if (nuevo.state === 'installed' && navigator.serviceWorker.controller) {
-              toast('Nueva versión disponible · toca para actualizar', () => location.reload());
-            }
+            if (nuevo.state === 'installed' && navigator.serviceWorker.controller) toast('Hay una versión nueva de Radar', () => location.reload(), 'Usarla');
           });
         });
       }).catch(() => {});
     });
   }
 
-  // ---------- ajustes nativos (APK) ----------
-  if (NATIVO) {
-    try {
-      const SB = window.Capacitor.Plugins && window.Capacitor.Plugins.StatusBar;
-      if (SB) { SB.setStyle({ style: 'DARK' }); SB.setBackgroundColor({ color: '#0a0b0e' }); }
-    } catch {}
-  }
-
-  // ---------- arranque ----------
+  // ================= ARRANQUE =================
   (async () => {
-    const [datos, ajustes, vista, ultimaVisita, guardados, lecturaFuentes] = await Promise.all([
-      Repo.get('datos'), Repo.get('ajustes'), Repo.get('vista'), Repo.get('ultimaVisita'), Repo.guardados(), Repo.get('lecturaFuentes'),
+    history.replaceState(null, '');
+    const [datos, ajustes, ultimaVisita, guardados, historial, descargados, lecturaFuentes] = await Promise.all([
+      Repo.get('datos'), Repo.get('ajustes'), Repo.get('ultimaVisita'), Repo.guardados(), Repo.historial(), Repo.idsArticulos(), Repo.get('lecturaFuentes'),
     ]);
-    estado.lecturaFuentes = lecturaFuentes || {};
     if (ajustes) estado.ajustes = { ...estado.ajustes, ...ajustes };
-    aplicarEscala();
-    if (vista && (vista === 'hoy' || vista === 'ultimo' || vista === 'guardados' || CATEGORIAS[vista])) estado.vista = vista;
+    estado.lecturaFuentes = lecturaFuentes || {};
     estado.ultimaVisita = ultimaVisita || 0;
     for (const g of guardados || []) estado.guardados.set(g.id, g);
-    if (datos) { estado.datos = datos; estado.desdeCache = true; }
+    for (const x of historial || []) estado.historial.set(x.id, x);
+    estado.descargados = new Set(descargados || []);
+    aplicarApariencia();
+    if (ancho.matches) { $('#lector').hidden = false; pintarLectorVacio(); }
+    if (datos) estado.datos = datos;
+    estado.cargando = false;
+    const bajada = descargar({ silencioso: true });
     render();
-    await descargar({ silencioso: true });
+    await bajada;
     Repo.set('ultimaVisita', Date.now());
     podarArticulos();
+    document.fonts?.ready.then(() => Alcance.repintar());
   })();
 })();

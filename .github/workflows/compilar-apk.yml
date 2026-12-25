@@ -1,5 +1,8 @@
 name: Compilar APK (Android)
 
+# Empaqueta la app con Capacitor y publica el APK en Releases.
+# Ejecútalo a mano desde Actions, o crea un tag que empiece con "v".
+
 on:
   workflow_dispatch:
   push:
@@ -38,10 +41,8 @@ jobs:
           REPO="${GITHUB_REPOSITORY#*/}"
           SITE="${SITE_URL:-https://${OWNER}.github.io/${REPO}/}"
           case "$SITE" in */) ;; *) SITE="$SITE/" ;; esac
-          VERSION="1.0.${GITHUB_RUN_NUMBER}"
-          mkdir -p apk/www
-          cp index.html styles.css app.js sw.js manifest.webmanifest apk/www/
-          cp -r icons apk/www/
+          VERSION="2.0.${GITHUB_RUN_NUMBER}"
+          bash scripts/armar-web.sh apk/www
           printf "window.RADAR_CONFIG = { dataUrl: '%sdata/noticias.json', version: '%s' };\n" "$SITE" "$VERSION" > apk/www/config.js
           cat apk/www/config.js
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
@@ -50,25 +51,19 @@ jobs:
         working-directory: apk
         run: |
           npm init -y > /dev/null
-          npm install --no-audit --no-fund @capacitor/core@latest @capacitor/cli@latest @capacitor/android@latest @capacitor/status-bar@latest @capacitor/share@latest
-          cat > capacitor.config.json <<EOF
-          {
-            "appId": "${APP_ID}",
-            "appName": "Radar",
-            "webDir": "www",
-            "backgroundColor": "#0a0b0e",
-            "android": { "backgroundColor": "#0a0b0e", "adjustMarginsForEdgeToEdge": "force" }
-          }
-          EOF
+          # Capacitor fijado en la versión 8: la 9 exige Node 24 y otro SDK de Android.
+          npm install --no-audit --no-fund @capacitor/core@8 @capacitor/cli@8 @capacitor/android@8 @capacitor/status-bar@8 @capacitor/share@8 @capacitor-community/text-to-speech@8
+          sed "s/__APP_ID__/${APP_ID}/g" capacitor.plantilla.json > capacitor.config.json
+          cat capacitor.config.json
           npx cap add android
 
       - name: Generar íconos y splash
         working-directory: apk
         continue-on-error: true
         run: |
-          npx --yes @capacitor/assets@latest generate --android \
-            --iconBackgroundColor '#0a0b0e' --iconBackgroundColorDark '#0a0b0e' \
-            --splashBackgroundColor '#0a0b0e' --splashBackgroundColorDark '#0a0b0e'
+          npx --yes @capacitor/assets@3 generate --android \
+            --iconBackgroundColor '#080a0d' --iconBackgroundColorDark '#080a0d' \
+            --splashBackgroundColor '#080a0d' --splashBackgroundColorDark '#080a0d'
 
       - name: Sincronizar y fijar versión
         working-directory: apk

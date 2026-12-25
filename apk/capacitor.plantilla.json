@@ -2,12 +2,9 @@
   "appId": "__APP_ID__",
   "appName": "Radar",
   "webDir": "www",
-  "backgroundColor": "#0a0b0e",
-  "android": {
-    "backgroundColor": "#0a0b0e",
-    "adjustMarginsForEdgeToEdge": "force"
-  },
+  "backgroundColor": "#080a0d",
+  "android": { "backgroundColor": "#080a0d" },
   "plugins": {
-    "CapacitorHttp": { "enabled": true }
+    "SystemBars": { "insetsHandling": "css", "style": "DARK", "initialViewportFitValueHint": "cover" }
   }
 }

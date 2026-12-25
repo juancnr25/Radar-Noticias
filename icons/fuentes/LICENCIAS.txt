@@ -1,0 +1,4 @@
+Letras incluidas, todas con licencia SIL Open Font License 1.1 (https://openfontlicense.org):
+Barlow Semi Condensed, Copyright 2017 The Barlow Project Authors (https://github.com/jpt/barlow)
+Literata, Copyright 2017 The Literata Project Authors (https://github.com/googlefonts/literata)
+B612 Mono, Copyright 2012 The B612 Project Authors (https://github.com/polarsys/b612)

@@ -90,14 +90,6 @@
       "dias": 4
     },
     {
-      "nombre": "Phys.org",
-      "url": "https://phys.org/rss-feed/",
-      "categoria": "ciencia",
-      "idioma": "en",
-      "max": 8,
-      "dias": 3
-    },
-    {
       "nombre": "La Brújula Verde",
       "url": "https://www.labrujulaverde.com/feed",
       "categoria": "historia",
@@ -139,22 +131,12 @@
       "dias": 10
     },
     {
-      "nombre": "Historia National Geographic",
-      "tipo": "html",
-      "url": "https://historia.nationalgeographic.com.es/",
+      "nombre": "Muy Interesante Historia",
+      "url": "https://muyinteresante.okdiario.com/historia/feed/",
       "categoria": "historia",
       "idioma": "es",
       "max": 6,
-      "dias": 14
-    },
-    {
-      "nombre": "National Geographic España",
-      "tipo": "html",
-      "url": "https://www.nationalgeographic.com.es/ciencia",
-      "categoria": "ciencia",
-      "idioma": "es",
-      "max": 6,
-      "dias": 14
+      "dias": 10
     },
     {
       "nombre": "Muy Interesante",
@@ -179,6 +161,14 @@
       "idioma": "en",
       "max": 6,
       "dias": 4
+    },
+    {
+      "nombre": "The Conversation",
+      "url": "https://theconversation.com/es/ciencia/articles.atom",
+      "categoria": "ciencia",
+      "idioma": "es",
+      "max": 8,
+      "dias": 6
     }
   ]
 }
