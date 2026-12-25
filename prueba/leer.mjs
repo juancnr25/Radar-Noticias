@@ -29,10 +29,10 @@ for (const modo of ['apk', 'web']) {
     await pg.waitForTimeout(700);
     const r = await pg.evaluate(async (id) => {
       const art = await new Promise((ok) => { const q = indexedDB.open('radar'); q.onsuccess = () => { const g = q.result.transaction('articulos').objectStore('articulos').get(id); g.onsuccess = () => { q.result.close(); ok(g.result); }; }; });
-      return { via: art?.via, palabras: art?.palabras, autor: art?.autor, error: document.querySelector('.detalle')?.textContent, bl: (art?.bloques || []).map((x) => x.t === 'img' ? 'IMG ' + x.src.slice(0, 110) : `${x.t}${x.x.length} ${x.x.split(' ').slice(0, 8).join(' ')}`) };
+      return { via: art?.via, palabras: art?.palabras, autor: art?.autor, intentos: art?.intentos, error: document.querySelector('.detalle')?.textContent, bl: (art?.bloques || []).map((x) => x.t === 'img' ? 'IMG ' + x.src.slice(0, 110) : `${x.t}${x.x.length} ${x.x.split(' ').slice(0, 8).join(' ')}`) };
     }, n.id);
-    console.log(`\n### ${modo} | ${n.fuente} | ${r.via || 'SIN TEXTO'} | ${r.palabras || 0} palabras | ${r.bl.filter((x) => x.startsWith('IMG')).length} img | ${((Date.now() - t0) / 1000).toFixed(1)} s | ${r.autor || ''} | ${r.error || ''} | ${pedidos.join(',')}\n${n.url}`);
-    const corto = r.bl.length > 26 ? [...r.bl.slice(0, 12), `… (${r.bl.length - 22} más)`, ...r.bl.slice(-10)] : r.bl;
+    console.log(`\n### ${modo} | ${n.fuente} | ${r.via || 'SIN TEXTO'} | ${r.palabras || 0} palabras | ${r.bl.filter((x) => x.startsWith('IMG')).length} img | ${((Date.now() - t0) / 1000).toFixed(1)} s | ${r.autor || ''} | ${r.error || ''} | ${r.intentos || ''} | ${pedidos.join(',')}\n${n.url}`);
+    const corto = r.bl.length > 44 ? [...r.bl.slice(0, 24), `… (${r.bl.length - 38} más)`, ...r.bl.slice(-14)] : r.bl;
     console.log(corto.map((x) => '   ' + x).join('\n'));
     await pg.click('[data-lector=cerrar]'); await pg.waitForTimeout(modo === 'web' ? 2500 : 300);
   }

@@ -247,8 +247,8 @@
 
   // Ruta 2: lector externo Jina. Primero la página en HTML, que se limpia igual que la descarga
   // directa; si no la entrega, su versión en texto.
-  let jinaHtml = true;
-  async function viaJina(url, nota) {
+  let jinaHtml = true, sinHtml = 0;
+  async function viaJina(url, nota, fallos) {
     const revisar = (r) => {
       if (!r.ok) throw errorDe(`El lector externo respondió ${r.status}.`, r.status === 429 ? 'http' : 'bloqueo', `jina ${r.status}`);
       if (r.texto.length < 6000 && ES_BLOQUEO.test(r.texto)) throw errorDe('El sitio pidió verificación humana.', 'bloqueo', 'jina verificación');
@@ -257,10 +257,11 @@
     if (jinaHtml) {
       try {
         const t = revisar(await pedir('https://r.jina.ai/' + url, { headers: { Accept: 'text/plain', 'X-Return-Format': 'html' }, timeout: 40000 }));
-        if (/<(p|article|main)[\s>]/i.test(t)) return extraer(t, url, nota, 'jina-html');
+        if (/<(p|article|main)[\s>]/i.test(t)) return (sinHtml = 0, extraer(t, url, nota, 'lector-html'));
       } catch (e) {
-        if (!e.tipo) jinaHtml = false; // el navegador no permitió la cabecera
-        else if (/jina (4|5)|verificación/.test(e.detalle || '')) throw e;
+        fallos.push(`lector-html: ${e.detalle || e.message}`);
+        if (/verificación/.test(e.detalle || '')) throw e;
+        if (!e.tipo && ++sinHtml >= 3) jinaHtml = false; // el navegador no permite la cabecera
       }
     }
     return desdeMarkdown(revisar(await pedir('https://r.jina.ai/' + url, { headers: { Accept: 'text/plain' }, timeout: 40000 })), url, nota);
@@ -278,7 +279,7 @@
     if (!mejor || mejor.palabras < 160) {
       alAvanzar('Descargando');
       try {
-        const j = await viaJina(url, nota);
+        const j = await viaJina(url, nota, fallos);
         if (!mejor || j.palabras > mejor.palabras * 1.5) mejor = j;
       } catch (e) { fallos.push(e.detalle || e.message); tipos.push(e.tipo); }
     }
@@ -287,6 +288,7 @@
       throw errorDe(bloqueo ? 'Este sitio bloquea la lectura automática de sus artículos.' : 'No pude descargar el artículo. Revisa tu conexión.',
         bloqueo ? 'bloqueo' : 'red', fallos.join(', '));
     }
+    mejor.intentos = fallos.join(', ');
     return mejor;
   }
 
@@ -319,7 +321,8 @@
   // Los bloques llegan con pistas (nivel de título, proporción de enlaces, imagen enlazada)
   // y de aquí salen solo los del artículo.
   const VERSION_TEXTO = 3; // los artículos guardados con otra versión se vuelven a descargar
-  const FIN_DURO = /^(story source|cite this page|explore more|references?|referencias|bibliograf[ií]a|fuentes consultadas|about the authors?|sobre (el autor|la autora)|comments?( \(\d+\))?|comentarios|los mejores comentarios|join the (conversation|discussion)|view comments|topics|tags|temas( de inter[eé]s)?|latest (articles|news|stories)|most (popular|read)|lo m[aá]s (le[ií]do|visto)|trending( now| topics)?|more stories|m[aá]s noticias|otras webs|s[ií]guenos|follow us|en xataka hablamos)\b.{0,40}$/i;
+  const CUENTA = /(enter (the|your|a new)|validate your|update your (mobile|email)|we have sent a code|publicly viewable|display name|your new password|six-digit)/i;
+  const FIN_DURO = /^(from your site articles|related articles around the web|national aeronautics and space administration|story source|cite this page|explore more|references?|referencias|bibliograf[ií]a|fuentes consultadas|about the authors?|sobre (el autor|la autora)|comments?( \(\d+\))?|comentarios|los mejores comentarios|join the (conversation|discussion)|view comments|topics|tags|temas( de inter[eé]s)?|latest (articles|news|stories)|most (popular|read)|lo m[aá]s (le[ií]do|visto)|trending( now| topics)?|more stories|m[aá]s noticias|otras webs|s[ií]guenos|follow us|en xataka hablamos)\b.{0,40}$/i;
   const FIN_SUAVE = /^(related( stories| articles| topics| terms| content| reading| coverage)?|you may (also )?like|you might (also )?like|recommended|read (more|next|also)|more (from|on|like|about)|keep reading|see also|what to read next|editor'?s (picks?|choice)|sign up|subscribe|newsletters?|get (the|our)|stay (up|on)|join (our|us)|today'?s best|best deals?|shop|te (puede|podr[ií]a) interesar|tambi[eé]n te|relacionad[ao]s?|art[ií]culos? relacionad|m[aá]s (en|sobre|de)|lee tambi[eé]n|suscr[ií]bete|bolet[ií]n|recomendad|no te pierdas|ofertas?|en (espinof|xataka|genbeta|applesfera|trendencias|directo al paladar|muy interesante)\b)/i;
   const BASURA = new RegExp([
     'affiliate commission', 'purchase through links', 'comisi[oó]n por (estos|las compras|cada)', 'enlaces? de afiliad', 'precio (podr[ií]a|puede) variar',
@@ -328,7 +331,7 @@
     'ad-?free', 'sin anuncios', 'premium access', 'acceso premium', 'exclusive (features|interviews|content)', '^(discover|get|try|join) (pro|plus|premium)\\b', '^choose your .{0,40}experience', '^unlock ',
     '^(subscribe|suscr[ií]bete|suscribirse)\\b', '^(advertisement|publicidad|anuncio|patrocinado|sponsored)', '^skip (to|past)', '^ir al contenido', 'enable javascript', 'cookies? (policy|settings)|pol[ií]tica de (cookies|privacidad)|privacy policy',
     'all rights reserved', 'todos los derechos reservados', '^follow .{2,60} on (x|twitter|facebook|google|bluesky|instagram|tiktok|linkedin|flipboard)', 'preferred source on google', 'google discover', 's[ií]guenos en',
-    '^(share|compartir)( this)?( article)?\\b.{0,40}$', '^copy link', '^enlace copiado', '^(facebook|twitter|x|whatsapp|reddit|pinterest|flipboard|linkedin|e-?mail)( |,|$)', '^social links navigation', '^(date|source|summary|fecha|creado|published|updated|publicado por|actualizado)\\s*:?\\s.{0,140}$', '^date: ?.{4,40}source:', '^(date|source|summary):', '^full story$',
+    '^(share|compartir)( this)?( article)?\\b.{0,40}$', '^copy link', '^enlace copiado', '^(facebook|twitter|x|whatsapp|reddit|pinterest|flipboard|linkedin|e-?mail)( |,|$)', '^social links navigation', '^(date|source|summary|fecha|creado|published|updated|publicado por|actualizado)\\s*:?\\s.{0,140}$', '^date: ?.{4,40}source:', '^(date|source|summary):', '^full story$', 'there was a problem', 'refresh the page', 'keep me informed', '^\\[x?\\]', "^i'm in\\b", 'this page will close', '^help us improve', '^join the .{2,30} family', 'best way to follow',
     '^(view|see|check|ver) (deal|price|at|in|en|oferta|precio)', '^(buy|shop|comprar|save|ahorra)\\b.{0,80}$', '(\\$|€|£) ?\\d[\\d.,]* (at|from|en|on) (amazon|walmart|best buy|target|ebay|newegg|b&h|mediamarkt|pccomponentes|aliexpress)', '\\b(was|antes|rrp|pvp)\\b:? ?(\\$|€|£)?\\d', '^(cargando|loading)\\.*$', '^(see|ver|leer) (more|m[aá]s|\\d+ comentarios)',
   ].join('|'), 'i');
   const FIRMA = /^(\p{Lu}[\p{L}'’.-]+ ){2,4}(is|was|has|es|ha sido) .{0,140}(writer|editor|reporter|journalist|contributor|correspondent|author|periodista|redactora?|divulgadora?|colaboradora?|autora?)\b/u;
@@ -394,7 +397,9 @@
       if (rotulo && FIN_DURO.test(x) && palabras >= 60) break;
       if (rotulo && b.t !== 'h' && enl > 0.6) continue;               // enlace suelto a otra nota
       if (rotulo && (FIN_DURO.test(x) || FIN_SUAVE.test(x))) { saltando = true; titulo = null; continue; }
-      if (FIRMA.test(x) && palabras >= 100 && x.length < 700) break;
+      if (CUENTA.test(x) && x.length < 260 && palabras >= 60) break;   // formularios de la cuenta al pie
+      if (FIRMA.test(x) && x.length < 700) { if (palabras >= 60) break; continue; }
+      if (b.t === 'p' && x.replace(/[^\p{L}\d]/gu, '').length < 6) continue;
       if (BASURA.test(x) && x.length < 420) { if (b.t === 'h') { saltando = true; titulo = null; } continue; }
 
       if (b.t === 'h' || (b.neg && x.length < 110 && palabras > 0)) {
@@ -438,28 +443,38 @@
       try { src = new URL(src, url).href; } catch { return; }
       if (/^https?:/.test(src)) bloques.push({ t: 'img', src, alt: (alt || '').replace(/^Image \d+:?\s*/i, ''), href });
     };
-    for (let trozo of cuerpo.split(/\n\s*\n/)) {
-      trozo = trozo.trim();
-      if (!trozo || /^([-*_]\s*){3,}$/.test(trozo)) continue;
-      let lineas = trozo.split('\n');
-      if (lineas.length >= 2 && /^(=|-){3,}$/.test(lineas[1].trim())) {
-        const p = pistas(lineas[0]); if (p.x) bloques.push({ t: 'h', nivel: lineas[1].trim()[0] === '=' ? 1 : 2, x: p.x, enl: p.enl });
-        lineas = lineas.slice(2); trozo = lineas.join('\n').trim(); if (!trozo) continue;
-      }
+    const agregar = (t, texto, extra = {}) => {
       const conEnlace = new Set();
-      for (const m of trozo.matchAll(RE_IMG_ENL)) { conEnlace.add(m[2]); imagen(m[2], m[1], m[4]); }
-      for (const m of trozo.replace(RE_IMG_ENL, '').matchAll(RE_IMG)) if (!conEnlace.has(m[2])) imagen(m[2], m[1]);
-      const enc = /^(#{1,6})\s+(.*)/.exec(lineas[0]);
-      if (enc) { const p = pistas(enc[2]); if (p.x) bloques.push({ t: 'h', nivel: enc[1].length, x: p.x, enl: p.enl }); lineas = lineas.slice(1); trozo = lineas.join('\n').trim(); if (!trozo) continue; }
-      if (lineas.every((l) => /^\s*([-*+]|\d+[.)])\s+/.test(l) || /^\s{2,}\S/.test(l))) {
-        for (const l of lineas) { const p = pistas(l.replace(/^\s*([-*+]|\d+[.)])\s+/, '')); if (p.x) bloques.push({ t: 'li', ...p }); }
+      for (const m of texto.matchAll(RE_IMG_ENL)) { conEnlace.add(m[2]); imagen(m[2], m[1], m[4]); }
+      for (const m of texto.replace(RE_IMG_ENL, '').matchAll(RE_IMG)) if (!conEnlace.has(m[2])) imagen(m[2], m[1]);
+      const p = pistas(texto);
+      if (p.x) bloques.push({ ...p, t, ...extra });
+    };
+    let parrafo = [], item = null;
+    const soltar = () => {
+      if (item != null) { agregar('li', item); item = null; }
+      if (!parrafo.length) return;
+      const largo = parrafo.reduce((n, l) => n + l.length, 0) / parrafo.length;
+      if (parrafo.length >= 3 && largo < 45) parrafo.forEach((l) => agregar('p', l)); // líneas cortas seguidas: un menú
+      else agregar('p', parrafo.join(' '));
+      parrafo = [];
+    };
+    for (const cruda of cuerpo.split('\n')) {
+      const linea = cruda.trim();
+      if (!linea || /^([-*_]\s*){3,}$/.test(linea) || /^\|/.test(linea)) {
+        if (/^-{3,}$/.test(linea) && parrafo.length === 1 && parrafo[0].length < 160) { const t = parrafo[0]; parrafo = []; agregar('h', t, { nivel: 2 }); } else soltar();
         continue;
       }
-      if (lineas.every((l) => /^\s*>/.test(l))) { const p = pistas(trozo.replace(/^\s*>\s?/gm, '')); if (p.x) bloques.push({ ...p, t: 'q' }); continue; }
-      // varias líneas cortas seguidas son un menú, no un párrafo
-      const partes = lineas.length >= 3 && trozo.length / lineas.length < 45 ? lineas : [trozo];
-      for (const t of partes) { const p = pistas(t); if (p.x) bloques.push({ t: 'p', ...p }); }
+      if (/^={3,}$/.test(linea)) { const t = parrafo.pop(); soltar(); if (t) agregar('h', t, { nivel: 1 }); continue; }
+      const enc = /^(?:\[\s*\]\([^)]*\)|<[^>]*>|\s)*(#{1,6})\s+(.+)$/.exec(linea);
+      if (enc) { soltar(); agregar('h', enc[2].replace(/\s+#+$/, ''), { nivel: enc[1].length }); continue; }
+      const li = /^(?:[-*+]|\d+[.)])\s+(.*)$/.exec(linea);
+      if (li) { soltar(); item = li[1]; continue; }
+      if (/^>/.test(linea)) { soltar(); const t = linea.replace(/^[>\s]+/, ''), u = bloques[bloques.length - 1]; if (t) { if (u?.t === 'q' && u.abierta) { u.x += ' ' + enLinea(t); } else agregar('q', t, { abierta: true }); } continue; }
+      if (item != null) { if (/^\s{2,}/.test(cruda)) { item += ' ' + linea; continue; } soltar(); }
+      parrafo.push(linea);
     }
+    soltar();
     return terminar(bloques, url, nota, tituloPagina, 'texto');
   }
 
@@ -676,7 +691,7 @@ Responde SOLO con JSON: {"t":["...", "..."]}`;
         }
         if (ex) {
           registrarResultado(n.fuente, true);
-          art = { v: VERSION_TEXTO, id: n.id, url: n.url, via: ex.via, idioma: esIngles(n) ? 'en' : 'es', bloques: ex.bloques, palabras: ex.palabras, autor: ex.autor, tr: {}, descargado: Date.now() };
+          art = { v: VERSION_TEXTO, id: n.id, url: n.url, via: ex.via, intentos: ex.intentos, idioma: esIngles(n) ? 'en' : 'es', bloques: ex.bloques, palabras: ex.palabras, autor: ex.autor, tr: {}, descargado: Date.now() };
           await Repo.guardarArticulo(art);
         }
       }
