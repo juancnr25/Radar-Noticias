@@ -15,7 +15,7 @@ El mismo repositorio genera:
 
 ```
 GitHub Actions (cada 3 h)
-  ├─ lee 20 fuentes (RSS y sitios sin RSS como National Geographic) (scripts/fuentes.json)
+  ├─ lee 21 fuentes (RSS y sitios sin RSS como National Geographic) (scripts/fuentes.json)
   ├─ traduce y resume las notas en inglés con Groq  (reutiliza lo ya traducido)
   ├─ arma el Resumen del día y las efemérides (Wikipedia en español)
   └─ publica data/noticias.json + la app en GitHub Pages

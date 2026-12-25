@@ -15,4 +15,4 @@ jobs:
       - run: |
           bash scripts/armar-web.sh _site && mkdir -p _site/data
           curl -sS "https://juancnr25.github.io/Radar-Noticias/data/noticias.json?t=$(date +%s)" -o _site/data/noticias.json
-          cd prueba && npm init -y >/dev/null && npm i playwright-core@1 --no-audit --no-fund >/dev/null && (cd ../scripts && npm i --no-audit --no-fund >/dev/null) && node fuentes.mjs && node leer.mjs
+          cd prueba && npm init -y >/dev/null && npm i playwright-core@1 --no-audit --no-fund >/dev/null && (cd ../scripts && npm i --no-audit --no-fund >/dev/null) && node leer.mjs

@@ -3,6 +3,11 @@ import http from 'node:http'; import { readFile } from 'node:fs/promises'; impor
 const raiz = new URL('../_site/', import.meta.url).pathname;
 http.createServer(async (q, r) => { const u = q.url.split('?')[0]; const f = raiz + (u === '/' ? 'index.html' : u.slice(1)); try { const b = await readFile(f); r.setHeader('content-type', { js: 'text/javascript', css: 'text/css', html: 'text/html', json: 'application/json' }[f.split('.').pop()] || 'application/octet-stream'); r.end(b); } catch { r.statusCode = 404; r.end(); } }).listen(8090);
 const datos = JSON.parse(await readFile(raiz + 'data/noticias.json', 'utf8'));
+const { parsearFeed } = await import('../scripts/actualizar.mjs');
+const { fuentes } = JSON.parse(await readFile(new URL('../scripts/fuentes.json', import.meta.url), 'utf8'));
+for (const f of fuentes.filter((f) => /New Atlas|Singularity/.test(f.nombre))) { const x = await (await fetch(f.url, { headers: { 'User-Agent': 'Mozilla/5.0 (compatible; RadarNoticias/1.0)' } })).text(); for (const n of parsearFeed(x, f).slice(0, 4)) datos.items.unshift({ ...n, resumen: n.texto.slice(0, 200), tituloOriginal: n.titulo, traducido: true, idiomaOriginal: 'en' }); }
+datos.items = datos.items.filter((n) => /New Atlas|Singularity|Verge|Hipertextual|Live Science|Ars|Br.jula/.test(n.fuente));
+await (await import('node:fs/promises')).writeFile(raiz + 'data/noticias.json', JSON.stringify(datos));
 const por = {}; for (const n of datos.items) (por[n.fuente] ||= []).push(n);
 const b = await chromium.launch({ channel: 'chrome', args: ['--no-sandbox'] });
 async function nativo(o) {
@@ -20,7 +25,7 @@ for (const modo of ['apk', 'web']) {
   pg.on('request', (q) => { if (/jina/.test(q.url())) pedidos.push(q.method() + ' ' + (q.headers()['x-return-format'] || 'texto')); });
   if (modo === 'apk') { await pg.exposeFunction('__nativo', nativo); await pg.addInitScript(() => { window.Capacitor = { isNativePlatform: () => true, Plugins: { CapacitorHttp: { request: async (o) => { const r = await window.__nativo(o); if (r.error) throw new Error(r.error); return r; } } } }; }); }
   await pg.goto('http://127.0.0.1:8090/'); await pg.waitForTimeout(2500); await pg.click('#nav [data-vista=explorar]');
-  const lista = modo === 'apk' ? Object.values(por).flatMap((l) => l.slice(0, 2)) : Object.values(por).map((l) => l[0]).slice(0, 14);
+  const lista = modo === 'apk' ? Object.values(por).flatMap((l) => l.slice(0, /New|Sing/.test(l[0].fuente) ? 4 : 2)) : Object.values(por).map((l) => l[0]).slice(0, 14);
   for (const n of lista) {
     pedidos.length = 0;
     await pg.evaluate((id) => document.querySelector(`#resultados .fila[data-id="${id}"] a`).click(), n.id);
