@@ -416,7 +416,9 @@ async function datosPrevios() {
 // ---------- ofertas ----------
 const OFERTA = /\b(oferta|ofert[oó]n|chollo|rebajad[oa]s?|descuento|cup[oó]n|baja de precio|precio m[ií]nimo|m[ií]nimo hist[oó]rico|black friday|cyber monday|prime day|regalos? estrella|best deals?|deals? of|on sale|save \$|\d+ ?% off|lowest price|gift guide)\b/i;
 const PRECIO = /(\d[\d.,]* ?€|€ ?\d|\$ ?\d[\d.,]*(?! ?(m|b|t|million|billion|millones)))/i;
+const URL_OFERTA = /[/-](deals?|sale|black-friday|cyber-monday|prime-day|gift-guide|ofertas?|chollos?|descuentos?|rebajas?)([/-]|\.html|$)/i;
 function esOferta(n) {
+  try { if (URL_OFERTA.test(new URL(n.url).pathname)) return true; } catch {}
   if (!OFERTA.test(n.titulo)) return false;
   return PRECIO.test(n.titulo) || PRECIO.test(n.texto) || /amazon|aliexpress|mediamarkt|pccomponentes|best buy|walmart|navidad|prime|deal/i.test(`${n.titulo} ${n.texto}`);
 }

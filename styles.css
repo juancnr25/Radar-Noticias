@@ -268,6 +268,7 @@ a.enlace { display: inline-block; padding: 10px 0; font-weight: 400; text-decora
 .pendiente { opacity: .45; }
 .hablando { background: color-mix(in srgb, var(--cian) 17%, transparent); box-shadow: 0 0 0 7px color-mix(in srgb, var(--cian) 17%, transparent); border-radius: 2px; }
 .lec-aviso { margin: 0 0 24px; padding: 16px; border-radius: 10px; background: var(--capa); font: 400 17px/1.4 var(--sans); }
+.lec-aviso.final { margin: 26px 0 0; }
 .lec-aviso .boton { margin-top: 14px; } .lec-aviso .acciones { margin: 0; } .lec-aviso strong { font-weight: 600; }
 .detalle { margin-top: 12px; font: 400 12px/1.4 var(--mono); color: var(--texto3); overflow-wrap: anywhere; }
 .puntos { margin-top: 14px; padding: 16px; border-radius: 10px; background: var(--capa); font-size: 17px; line-height: 1.38; }

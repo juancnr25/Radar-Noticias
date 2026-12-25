@@ -250,6 +250,7 @@
   let jinaHtml = true, sinHtml = 0;
   async function viaJina(url, nota, fallos) {
     const revisar = (r) => {
+      if (r.status === 403 && /AbuseAlleviation|blocked until/i.test(r.texto)) throw errorDe('El lector externo tiene este sitio en pausa por exceso de uso. Prueba en un rato.', 'pausa', 'jina en pausa');
       if (!r.ok) throw errorDe(`El lector externo respondió ${r.status}.`, r.status === 429 ? 'http' : 'bloqueo', `jina ${r.status} ${(/"(?:readableMessage|message)"\s*:\s*"([^"]{0,110})/.exec(r.texto) || [, r.texto.slice(0, 80)])[1]}`.replace(/\s+/g, ' '));
       if (r.texto.length < 6000 && ES_BLOQUEO.test(r.texto)) throw errorDe('El sitio pidió verificación humana.', 'bloqueo', 'jina verificación');
       return r.texto;
@@ -260,7 +261,7 @@
         if (/<(p|article|main)[\s>]/i.test(t)) return (sinHtml = 0, extraer(t, url, nota, 'lector-html'));
       } catch (e) {
         fallos.push(`lector-html: ${e.detalle || e.message}`);
-        if (/verificación/.test(e.detalle || '')) throw e;
+        if (/verificación|en pausa/.test(e.detalle || '')) throw e;
         if (!e.tipo && ++sinHtml >= 3) jinaHtml = false; // el navegador no permite la cabecera
       }
     }
@@ -276,7 +277,7 @@
       try { mejor = await viaHtml(url, nota); } catch (e) { fallos.push(e.detalle || e.message); tipos.push(e.tipo); }
     }
     // El lector externo entra si no hubo texto o quedó corto. Gana solo si trae bastante más.
-    if (!mejor || mejor.palabras < 160) {
+    if (!mejor || (mejor.palabras < 160 && !mejor.parcial)) {
       alAvanzar('Descargando');
       try {
         const j = await viaJina(url, nota, fallos);
@@ -285,6 +286,7 @@
     }
     if (!mejor) {
       const bloqueo = tipos.includes('bloqueo');
+      if (tipos.includes('pausa') && !bloqueo) throw errorDe('El servicio que descarga los artículos en la versión web tiene este sitio en pausa. Prueba en un rato o ábrelo en el navegador.', 'pausa', fallos.join(', '));
       throw errorDe(bloqueo ? 'Este sitio bloquea la lectura automática de sus artículos.' : 'No pude descargar el artículo. Revisa tu conexión.',
         bloqueo ? 'bloqueo' : 'red', fallos.join(', '));
     }
@@ -528,7 +530,7 @@
   // Quita de la página lo que no es artículo antes de buscar el texto
   function podarPagina(doc) {
     const total = [...doc.querySelectorAll('p')].reduce((s, p) => s + p.textContent.length, 0) || 1;
-    const fuera = 'nav, aside, footer, form, dialog, iframe, button, [role="navigation"], [role="dialog"], [aria-hidden="true"], [class*="newsletter" i], [id*="newsletter" i], [class*="subscri" i], [class*="signup" i], [class*="promo" i], [class*="related" i], [class*="recommend" i], [class*="recirc" i], [class*="affiliate" i], [class*="hawk" i], [class*="deal" i], [class*="buying" i], [class*="product-card" i], [class*="sponsor" i], [class*="advert" i], [class*="ad-slot" i], [class*="social" i], [class*="share" i], [class*="comment" i], [class*="trending" i], [class*="most-popular" i], [class*="author-bio" i], [class*="kiosq" i], [class*="paywall" i], [class*="modal" i], [class*="popup" i], [class*="breadcrumb" i]';
+    const fuera = '[hidden], [style*="display:none" i], [style*="display: none" i], nav, aside, footer, form, dialog, iframe, button, [role="navigation"], [role="dialog"], [aria-hidden="true"], [class*="newsletter" i], [id*="newsletter" i], [class*="subscri" i], [class*="signup" i], [class*="promo" i], [class*="related" i], [class*="recommend" i], [class*="recirc" i], [class*="affiliate" i], [class*="hawk" i], [class*="deal" i], [class*="buying" i], [class*="product-card" i], [class*="sponsor" i], [class*="advert" i], [class*="ad-slot" i], [class*="social" i], [class*="share" i], [class*="comment" i], [class*="trending" i], [class*="most-popular" i], [class*="author-bio" i], [class*="kiosq" i], [class*="paywall" i], [class*="modal" i], [class*="popup" i], [class*="breadcrumb" i]';
     for (const el of doc.querySelectorAll(fuera)) {
       if (/^(HTML|BODY|MAIN|ARTICLE)$/.test(el.tagName) || el.querySelector('h1')) continue;
       const suyo = [...el.querySelectorAll('p')].reduce((s, p) => s + p.textContent.length, 0);
@@ -547,11 +549,31 @@
       const actual = im.getAttribute('src') || '';
       if (s && (!actual || actual.startsWith('data:'))) im.setAttribute('src', s);
     });
+    // el sitio declara que el artículo completo es para suscriptores o registrados: se muestra solo lo que deja ver
+    const muro = /"isAccessibleForFree"\s*:\s*"?false/i.test(html);
     podarPagina(doc);
+    const partido = muro ? null : cuerpoPartido(doc);
     const art = new Readability(doc, { charThreshold: 300 }).parse();
     if (!art) throw errorDe('No encontré el texto del artículo.', 'extraccion', `${via} sin artículo`);
     const autor = (art.byline || '').replace(/\s+/g, ' ').trim();
-    return terminar(aBloques(art.content, url), url, nota, art.title, via, autor.length < 90 ? autor.replace(/^by\s+/i, 'Por ').replace(/\s+(published|last updated|updated|(january|february|march|april|may|june|july|august|september|october|november|december|\d{1,2}[/ .]))\b.*$/i, '') : '');
+    const entero = partido && partido.palabras > palabrasDe(art.textContent) * 1.25 ? partido.html : art.content;
+    const r = terminar(aBloques(entero, url), url, nota, art.title, via, autor.length < 90 ? autor.replace(/^by\s+/i, 'Por ').replace(/\s+(published|last updated|updated|(january|february|march|april|may|june|july|august|september|october|november|december|\d{1,2}[/ .]))\b.*$/i, '') : '');
+    r.parcial = muro && r.palabras < 250;
+    return r;
+  }
+
+  // Algunos sitios reparten el artículo en varios bloques iguales separados por anuncios
+  function cuerpoPartido(doc) {
+    const grupos = new Map();
+    for (const p of doc.querySelectorAll('p')) {
+      const c = p.parentElement, clase = c && typeof c.className === 'string' ? c.className.trim() : '';
+      if (!clase || !/content|body|article|post|entry|text/i.test(clase)) continue;
+      const k = c.tagName + '.' + clase, g = grupos.get(k) || { cajas: new Set(), palabras: 0 };
+      g.cajas.add(c); g.palabras += palabrasDe(p.textContent); grupos.set(k, g);
+    }
+    const mejor = [...grupos.values()].sort((a, b) => b.palabras - a.palabras)[0];
+    if (!mejor || mejor.cajas.size < 2 || mejor.cajas.size > 40 || mejor.palabras < 200) return null;
+    return { html: [...mejor.cajas].map((c) => c.innerHTML).join(''), palabras: mejor.palabras };
   }
 
   // ---------- Groq desde el dispositivo ----------
@@ -691,7 +713,7 @@ Responde SOLO con JSON: {"t":["...", "..."]}`;
         }
         if (ex) {
           registrarResultado(n.fuente, true);
-          art = { v: VERSION_TEXTO, id: n.id, url: n.url, via: ex.via, intentos: ex.intentos, idioma: esIngles(n) ? 'en' : 'es', bloques: ex.bloques, palabras: ex.palabras, autor: ex.autor, tr: {}, descargado: Date.now() };
+          art = { v: VERSION_TEXTO, id: n.id, url: n.url, via: ex.via, intentos: ex.intentos, parcial: !!ex.parcial, idioma: esIngles(n) ? 'en' : 'es', bloques: ex.bloques, palabras: ex.palabras, autor: ex.autor, tr: {}, descargado: Date.now() };
           await Repo.guardarArticulo(art);
         }
       }
@@ -1340,6 +1362,7 @@ Responde SOLO con JSON: {"t":["...", "..."]}`;
         if (!estado.ajustes.groqKey) cuerpo = avisoClave() + cuerpo;
         else if (!enCurso.has(n.id)) cuerpo = `<div class="lec-aviso"><p>Una parte del texto sigue en inglés.</p><button class="boton fuerte" data-lector="traducir"><span>Traducir ahora</span></button></div>${cuerpo}`;
       }
+      if (art.parcial) cuerpo += `<div class="lec-aviso final"><p><strong>${esc(n.fuente)} muestra solo el comienzo.</strong> El resto es para usuarios registrados o suscriptores.</p><a class="boton" href="${esc(urlSegura(n.url))}" target="_blank" rel="noopener">${icono('fuera')}<span>Seguir en ${esc(n.fuente)}</span></a></div>`;
     } else if (lector.error) {
       cuerpo = resumenPrevio(n) + avisoError(lector.error);
     } else {
@@ -1392,7 +1415,7 @@ Responde SOLO con JSON: {"t":["...", "..."]}`;
         <button class="boton" data-lector="forzar"><span>Intentar de nuevo</span></button></div>${detalle}</div>`;
     }
     return `<div class="lec-aviso"><p><strong>No se pudo descargar el texto completo.</strong> ${esc(e.message || '')}</p>
-      <button class="boton" data-lector="forzar"><span>Intentar de nuevo</span></button>${detalle}</div>`;
+      <div class="acciones"><button class="boton fuerte" data-lector="forzar"><span>Intentar de nuevo</span></button>${e.tipo === 'pausa' ? `<a class="boton" href="${esc(urlSegura(esIngles(n) ? urlTraducida(n.url) : n.url))}" target="_blank" rel="noopener"><span>${esIngles(n) ? 'Leer traducida' : 'Abrir en el navegador'}</span></a>` : ''}</div>${detalle}</div>`;
   }
 
   function pintarTraducciones(art, indices) {
