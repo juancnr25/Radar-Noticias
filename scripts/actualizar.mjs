@@ -92,7 +92,9 @@ async function traer(url, { timeout = 20000, json = false } = {}) {
 
 // ---------- RSS / Atom ----------
 const parser = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: '@_', textNodeName: '#text',
-  cdataPropName: '__cdata', processEntities: true, htmlEntities: true, trimValues: true });
+  cdataPropName: '__cdata', htmlEntities: true, trimValues: true,
+  // The Conversation manda artículos enteros en el feed y supera el límite normal de 1000 entidades
+  processEntities: { enabled: true, maxTotalExpansions: 200000, maxExpandedLength: 5000000 } });
 
 function imagenDe(it, htmlCrudo) {
   const cands = [];
