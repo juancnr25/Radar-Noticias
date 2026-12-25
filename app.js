@@ -336,7 +336,7 @@
     '^(share|compartir)( this)?( article)?\\b.{0,40}$', '^copy link', '^enlace copiado', '^(facebook|twitter|x|whatsapp|reddit|pinterest|flipboard|linkedin|e-?mail)( |,|$)', '^social links navigation', '^(date|source|summary|fecha|creado|published|updated|publicado por|actualizado)\\s*:?\\s.{0,140}$', '^date: ?.{4,40}source:', '^(date|source|summary):', '^full story$', 'there was a problem', 'refresh the page', 'keep me informed', '^\\[x?\\]', "^i'm in\\b", 'this page will close', '^help us improve', 'follow topics and authors', '^disfruta de las mejores historias', '^una versi[oó]n de este art[ií]culo', '^join the .{2,30} family', 'best way to follow',
     '^(view|see|check|ver) (deal|price|at|in|en|oferta|precio)', '^(buy|shop|comprar|save|ahorra)\\b.{0,80}$', '(\\$|€|£) ?\\d[\\d.,]* (at|from|en|on) (amazon|walmart|best buy|target|ebay|newegg|b&h|mediamarkt|pccomponentes|aliexpress)', '\\b(was|antes|rrp|pvp)\\b:? ?(\\$|€|£)?\\d', '^(cargando|loading)\\.*$', '^(see|ver|leer) (more|m[aá]s|\\d+ comentarios)',
   ].join('|'), 'i');
-  const FIRMA = /^(\p{Lu}[\p{L}'’.-]+ ){2,4}(is|was|has|es|ha sido) .{0,140}(writer|editor|reporter|journalist|contributor|correspondent|author|periodista|redactora?|divulgadora?|colaboradora?|autora?)\b/u;
+  const FIRMA = /^(?!(?:The|This|That|A|An|El|La|Los|Las|Un|Una|Este|Esta|In|On|For|One)\s)(\p{Lu}[\p{L}'’.-]+ ){2,4}(is|was|has been|served as|es|ha sido|fue) (an? |the |un |una |also )?([\p{L}'’.,-]+ ){0,7}(writer|editor|reporter|journalist|contributor|correspondent|columnist|historian|author|periodista|redactora?|divulgadora?|colaboradora?|autora?)\b/u;
   const IMG_MALA = /logo|avatar|gravatar|author|headshot|profile|icon|sprite|badge|banner|promo|newsletter|subscri|suscri|magazine-?cover|affiliate|sponsor|advert|\/ads?\/|deal|offer|oferta|coupon|cup[oó]n|pixel|tracking|1x1|spacer|placeholder|flexi|\.svg(\?|$)|\.gif(\?|$)/i;
 
   const palabrasDe = (s) => (s ? s.split(/\s+/).filter(Boolean).length : 0);
@@ -356,17 +356,22 @@
     return !an || Number(an[1]) >= 300;
   }
 
-  function limpiar(bloques, { titulos = [], url = '' } = {}) {
-    // 1. inicio: el título de la nota; si no aparece, donde empieza el texto corrido
+  function limpiar(bloques, { titulos = [], url = '', delHtml = false } = {}) {
+    // 1. inicio: el título de la nota. Un subtítulo parecido en medio del texto no cuenta.
     const nombres = titulos.filter(Boolean);
-    const esTitulo = (b) => b.t === 'h' && nombres.some((t) => parecido(t, b.x) >= 0.6);
+    const esTitulo = (b) => b.t === 'h' && nombres.some((t) => parecido(t, b.x) >= 0.6 && fichas(b.x).size >= fichas(t).size * 0.6);
+    const antes = (i) => bloques.slice(0, i).filter(denso).length;
     let ini = bloques.findIndex((b) => b.nivel === 1 && esTitulo(b));
     if (ini < 0) ini = bloques.findIndex(esTitulo);
-    if (ini < 0) {
+    if (ini > 0 && antes(ini) >= (delHtml ? 1 : 3)) ini = -1;
+    if (ini < 0 && !delHtml) {
       const h1 = bloques.findIndex((b) => b.t === 'h' && b.nivel === 1 && !BASURA.test(b.x) && palabrasDe(b.x) >= 4);
       const texto = bloques.findIndex((b, i) => denso(b) && bloques.slice(i, i + 8).filter(denso).length >= 3);
       ini = h1 >= 0 && (texto < 0 || h1 < texto) ? h1 : Math.max(-1, texto - 1);
     }
+    // En la página en HTML el artículo ya viene separado: una señal de final con mucho texto por delante es un recuadro
+    const total = bloques.filter(denso).length;
+    const esFinal = (i) => !delHtml || bloques.slice(i + 1).filter(denso).length <= Math.max(1, total * 0.3);
 
     // 2. recorrido: se quedan los párrafos del artículo y sus imágenes
     const out = [];
@@ -396,11 +401,11 @@
 
       const corto = x.length < 90 && !cierra(x);
       const rotulo = b.t === 'h' || corto || (b.neg && x.length < 110);
-      if (rotulo && FIN_DURO.test(x) && palabras >= 60) break;
+      if (rotulo && FIN_DURO.test(x) && palabras >= 60 && esFinal(i)) break;
       if (rotulo && b.t !== 'h' && enl > 0.6) continue;               // enlace suelto a otra nota
       if (rotulo && (FIN_DURO.test(x) || FIN_SUAVE.test(x))) { saltando = true; titulo = null; continue; }
-      if (CUENTA.test(x) && x.length < 260 && palabras >= 60) break;   // formularios de la cuenta al pie
-      if (FIRMA.test(x) && x.length < 700) { if (palabras >= 60) break; continue; }
+      if (CUENTA.test(x) && x.length < 260 && palabras >= 60 && esFinal(i)) break;   // formularios de la cuenta al pie
+      if (FIRMA.test(x) && x.length < 700) { if (palabras >= 60 && esFinal(i)) break; continue; }
       if (b.t === 'p' && x.replace(/[^\p{L}\d]/gu, '').length < 6) continue;
       if (BASURA.test(x) && x.length < 420) { if (b.t === 'h') { saltando = true; titulo = null; } continue; }
 
@@ -411,7 +416,7 @@
         continue;
       }
       if (b.t === 'cap' || b.ital || /^\(?(image|photo|foto|imagen)( credit)?:/i.test(x)) {
-        if (previo?.t === 'img' && x.length < 400) out.push({ t: 'cap', x }); else if (b.ital && !saltando && cierra(x) && x.length > 90) sumar({ t: 'p', x });
+        if (previo?.t === 'img' && x.length < 400) out.push({ t: 'cap', x }); else if (b.ital && !saltando && cierra(x) && x.length > 40) sumar({ t: 'p', x });
         continue;
       }
       if (enl > 0.6 && x.length < 240) continue;
@@ -481,7 +486,7 @@
   }
 
   function terminar(crudos, url, nota, tituloPagina, via, autorPagina) {
-    const r = limpiar(crudos, { titulos: [nota?.tituloOriginal, nota?.titulo, tituloPagina], url });
+    const r = limpiar(crudos, { titulos: [nota?.tituloOriginal, nota?.titulo, tituloPagina], url, delHtml: via !== 'texto' });
     if (r.palabras < 60) throw errorDe('No encontré el texto del artículo. Puede tener muro de pago.', 'bloqueo', `${via} ${r.palabras} palabras`);
     return { bloques: r.bloques, palabras: r.palabras, autor: autorPagina || r.autor || '', via };
   }
