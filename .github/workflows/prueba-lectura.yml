@@ -1,0 +1,18 @@
+name: Prueba de lectura (temporal)
+on:
+  push:
+    branches: [prueba-lectura]
+permissions:
+  contents: read
+jobs:
+  leer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with: { node-version: 22 }
+      - run: |
+          bash scripts/armar-web.sh _site && mkdir -p _site/data
+          curl -sS "https://juancnr25.github.io/Radar-Noticias/data/noticias.json?t=$(date +%s)" -o _site/data/noticias.json
+          cd prueba && npm init -y >/dev/null && npm i playwright-core@1 --no-audit --no-fund >/dev/null && node leer.mjs
