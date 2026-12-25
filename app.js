@@ -250,7 +250,7 @@
   let jinaHtml = true, sinHtml = 0;
   async function viaJina(url, nota, fallos) {
     const revisar = (r) => {
-      if (!r.ok) throw errorDe(`El lector externo respondió ${r.status}.`, r.status === 429 ? 'http' : 'bloqueo', `jina ${r.status}`);
+      if (!r.ok) throw errorDe(`El lector externo respondió ${r.status}.`, r.status === 429 ? 'http' : 'bloqueo', `jina ${r.status} ${(/"(?:readableMessage|message)"\s*:\s*"([^"]{0,110})/.exec(r.texto) || [, r.texto.slice(0, 80)])[1]}`.replace(/\s+/g, ' '));
       if (r.texto.length < 6000 && ES_BLOQUEO.test(r.texto)) throw errorDe('El sitio pidió verificación humana.', 'bloqueo', 'jina verificación');
       return r.texto;
     };
@@ -363,7 +363,7 @@
     if (ini < 0) {
       const h1 = bloques.findIndex((b) => b.t === 'h' && b.nivel === 1 && !BASURA.test(b.x) && palabrasDe(b.x) >= 4);
       const texto = bloques.findIndex((b, i) => denso(b) && bloques.slice(i, i + 8).filter(denso).length >= 3);
-      ini = h1 >= 0 && (texto < 0 || h1 < texto) ? h1 : texto - 1;
+      ini = h1 >= 0 && (texto < 0 || h1 < texto) ? h1 : Math.max(-1, texto - 1);
     }
 
     // 2. recorrido: se quedan los párrafos del artículo y sus imágenes
@@ -551,7 +551,7 @@
     const art = new Readability(doc, { charThreshold: 300 }).parse();
     if (!art) throw errorDe('No encontré el texto del artículo.', 'extraccion', `${via} sin artículo`);
     const autor = (art.byline || '').replace(/\s+/g, ' ').trim();
-    return terminar(aBloques(art.content, url), url, nota, art.title, via, autor.length < 90 ? autor.replace(/^by\s+/i, 'Por ') : '');
+    return terminar(aBloques(art.content, url), url, nota, art.title, via, autor.length < 90 ? autor.replace(/^by\s+/i, 'Por ').replace(/\s+(published|last updated|updated|(january|february|march|april|may|june|july|august|september|october|november|december|\d{1,2}[/ .]))\b.*$/i, '') : '');
   }
 
   // ---------- Groq desde el dispositivo ----------
