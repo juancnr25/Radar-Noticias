@@ -96,8 +96,13 @@ jobs:
             rm -f "$RUNNER_TEMP/radar.jks"
           else
             echo "::warning::No hay keystore propio. Se generó un APK debug. Revisa el README para crear tu firma."
+            # Gradle crea la firma en ~/.config/.android si no se le indica la carpeta,
+            # y entonces la caché de arriba nunca la encuentra.
+            export ANDROID_USER_HOME="$HOME/.android"
+            mkdir -p "$ANDROID_USER_HOME"
             ./gradlew assembleDebug --no-daemon --stacktrace
             cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/Radar-${VERSION}-debug.apk"
+            ls -l "$ANDROID_USER_HOME/debug.keystore"
           fi
           ls -la "$GITHUB_WORKSPACE"/Radar-*.apk
 
