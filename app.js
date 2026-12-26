@@ -235,45 +235,62 @@
   const errorDe = (mensaje, tipo, detalle) => Object.assign(new Error(mensaje), { tipo, detalle });
 
   // Ruta 1: descargar el HTML de la página (APK nativo o proxy propio)
-  async function viaHtml(url) {
+  async function viaHtml(url, nota) {
     const proxy = (estado.ajustes.proxy || '').trim();
     const destino = !NATIVO && proxy ? proxy + (proxy.includes('?') ? '&' : '?') + 'url=' + encodeURIComponent(url) : url;
     const headers = NATIVO ? { 'User-Agent': UA_MOVIL, Accept: 'text/html,application/xhtml+xml', 'Accept-Language': 'es-PE,es;q=0.9,en;q=0.8' } : {};
     const r = await pedir(destino, { headers });
     if (!r.ok) throw errorDe(`El sitio respondió ${r.status}.`, [401, 403, 429, 503].includes(r.status) || ES_BLOQUEO.test(r.texto.slice(0, 4000)) ? 'bloqueo' : 'http', `html ${r.status}`);
     if (ES_BLOQUEO.test(r.texto.slice(0, 4000)) && r.texto.length < 40000) throw errorDe('El sitio pidió verificación humana.', 'bloqueo', 'html verificación');
-    return extraer(r.texto, url);
+    return extraer(r.texto, url, nota);
   }
 
-  // Ruta 2: Jina Reader (servicio gratuito que entrega el artículo limpio en Markdown, con CORS abierto)
-  async function viaJina(url) {
-    const r = await pedir('https://r.jina.ai/' + url, { headers: { Accept: 'text/plain' }, timeout: 40000 });
-    if (!r.ok) throw errorDe(`El lector externo respondió ${r.status}.`, r.status === 429 ? 'http' : 'bloqueo', `jina ${r.status}`);
-    if (r.texto.length < 4000 && ES_BLOQUEO.test(r.texto)) throw errorDe('El sitio pidió verificación humana.', 'bloqueo', 'jina verificación');
-    return desdeMarkdown(r.texto, url);
+  // Ruta 2: lector externo Jina. Primero la página en HTML, que se limpia igual que la descarga
+  // directa; si no la entrega, su versión en texto.
+  let jinaHtml = true, sinHtml = 0;
+  async function viaJina(url, nota, fallos) {
+    const revisar = (r) => {
+      if (r.status === 403 && /AbuseAlleviation|blocked until/i.test(r.texto)) throw errorDe('El lector externo tiene este sitio en pausa por exceso de uso. Prueba en un rato.', 'pausa', 'jina en pausa');
+      if (!r.ok) throw errorDe(`El lector externo respondió ${r.status}.`, r.status === 429 ? 'http' : 'bloqueo', `jina ${r.status} ${(/"(?:readableMessage|message)"\s*:\s*"([^"]{0,110})/.exec(r.texto) || [, r.texto.slice(0, 80)])[1]}`.replace(/\s+/g, ' '));
+      if (r.texto.length < 6000 && ES_BLOQUEO.test(r.texto)) throw errorDe('El sitio pidió verificación humana.', 'bloqueo', 'jina verificación');
+      return r.texto;
+    };
+    if (jinaHtml) {
+      try {
+        const t = revisar(await pedir('https://r.jina.ai/' + url, { headers: { Accept: 'text/plain', 'X-Return-Format': 'html' }, timeout: 40000 }));
+        if (/<(p|article|main)[\s>]/i.test(t)) return (sinHtml = 0, extraer(t, url, nota, 'lector-html'));
+      } catch (e) {
+        fallos.push(`lector-html: ${e.detalle || e.message}`);
+        if (/verificación|en pausa/.test(e.detalle || '')) throw e;
+        if (!e.tipo && ++sinHtml >= 3) jinaHtml = false; // el navegador no permite la cabecera
+      }
+    }
+    return desdeMarkdown(revisar(await pedir('https://r.jina.ai/' + url, { headers: { Accept: 'text/plain' }, timeout: 40000 })), url, nota);
   }
 
-  async function obtenerArticulo(url, alAvanzar = () => {}) {
-    const fallos = [], tipos = [];
+  async function obtenerArticulo(nota, alAvanzar = () => {}) {
+    const url = nota.url, fallos = [], tipos = [];
     const usarHtml = NATIVO || (estado.ajustes.proxy || '').trim();
     let mejor = null;
     if (usarHtml) {
-      alAvanzar('Descargando el artículo…');
-      try { mejor = await viaHtml(url); } catch (e) { fallos.push(e.detalle || e.message); tipos.push(e.tipo); }
+      alAvanzar('Descargando');
+      try { mejor = await viaHtml(url, nota); } catch (e) { fallos.push(e.detalle || e.message); tipos.push(e.tipo); }
     }
-    // si no hubo texto o quedó corto (muro de pago, página armada con JavaScript), prueba el lector externo
-    if (!mejor || mejor.palabras < 250) {
-      alAvanzar(mejor ? 'Buscando el texto completo…' : 'Descargando con el lector externo…');
+    // El lector externo entra si no hubo texto o quedó corto. Gana solo si trae bastante más.
+    if (!mejor || (mejor.palabras < 160 && !mejor.parcial)) {
+      alAvanzar('Descargando');
       try {
-        const j = await viaJina(url);
-        if (!mejor || j.palabras > mejor.palabras) mejor = j;
+        const j = await viaJina(url, nota, fallos);
+        if (!mejor || j.palabras > mejor.palabras * 1.5) mejor = j;
       } catch (e) { fallos.push(e.detalle || e.message); tipos.push(e.tipo); }
     }
     if (!mejor) {
       const bloqueo = tipos.includes('bloqueo');
+      if (tipos.includes('pausa') && !bloqueo) throw errorDe('El servicio que descarga los artículos en la versión web tiene este sitio en pausa. Prueba en un rato o ábrelo en el navegador.', 'pausa', fallos.join(', '));
       throw errorDe(bloqueo ? 'Este sitio bloquea la lectura automática de sus artículos.' : 'No pude descargar el artículo. Revisa tu conexión.',
-        bloqueo ? 'bloqueo' : 'red', fallos.join(' · '));
+        bloqueo ? 'bloqueo' : 'red', fallos.join(', '));
     }
+    mejor.intentos = fallos.join(', ');
     return mejor;
   }
 
@@ -301,81 +318,202 @@
   }
   const fuenteBloqueada = (fuente) => { const r = estado.lecturaFuentes?.[fuente]; return !!r && r.fallo >= 2 && r.ok === 0; };
 
-  // Convierte el Markdown de Jina en bloques seguros
-  function desdeMarkdown(md, url) {
-    let cuerpo = md;
-    const marca = md.indexOf('Markdown Content:');
-    if (marca >= 0) cuerpo = md.slice(marca + 'Markdown Content:'.length);
-    const autor = (/^Author:\s*(.+)$/m.exec(md) || [])[1] || '';
-    const limpiarInline = (t) => t
-      .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
-      .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
-      .replace(/<[^>]+>/g, '')
-      .replace(/(\*\*|__|\*|_|`)/g, '')
-      .replace(/\s+/g, ' ').trim();
-    const bloques = [];
-    const vistas = new Set();
-    const agregarImg = (src, alt) => {
-      try { src = new URL(src, url).href; } catch { return; }
-      if (!/^https?:/.test(src) || vistas.has(src) || /pixel|tracking|1x1|logo|avatar|icon/i.test(src)) return;
-      vistas.add(src); bloques.push({ t: 'img', src, alt: alt || '' });
-    };
-    const trozos = cuerpo.replace(/\r/g, '').split(/\n\s*\n/);
-    for (let trozo of trozos) {
-      trozo = trozo.trim();
-      if (!trozo) continue;
-      const lineas = trozo.split('\n');
-      // encabezado setext (Título\n=====)
-      if (lineas.length === 2 && /^[=-]{3,}$/.test(lineas[1].trim())) { const t = limpiarInline(lineas[0]); if (t) bloques.push({ t: 'h', x: t }); continue; }
-      if (/^#{1,6}\s/.test(trozo)) { const t = limpiarInline(trozo.replace(/^#{1,6}\s*/, '')); if (t) bloques.push({ t: 'h', x: t }); continue; }
-      // imágenes sueltas
-      const imgs = [...trozo.matchAll(/!\[([^\]]*)\]\(([^)\s]+)[^)]*\)/g)];
-      const sinImg = limpiarInline(trozo);
-      if (imgs.length && sinImg.length < 3) { imgs.forEach((m) => agregarImg(m[2], m[1])); continue; }
-      // descarta menús: muchos enlaces y poco texto propio
-      const enlaces = (trozo.match(/\]\(/g) || []).length;
-      const textoEnlaces = [...trozo.matchAll(/\[([^\]]*)\]\(/g)].reduce((s, m) => s + m[1].length, 0);
-      if (enlaces >= 3 && textoEnlaces / Math.max(1, sinImg.length) > 0.6) continue;
-      if (lineas.every((l) => /^\s*([-*+]|\d+\.)\s+/.test(l))) {
-        for (const l of lineas) { const t = limpiarInline(l.replace(/^\s*([-*+]|\d+\.)\s+/, '')); if (t.length > 2) bloques.push({ t: 'li', x: t }); }
+  // ================= LIMPIEZA: solo el artículo =================
+  // Las páginas traen menús, inicio de sesión, boletines, ofertas y notas relacionadas.
+  // Los bloques llegan con pistas (nivel de título, proporción de enlaces, imagen enlazada)
+  // y de aquí salen solo los del artículo.
+  const VERSION_TEXTO = 3; // los artículos guardados con otra versión se vuelven a descargar
+  const CUENTA = /(enter (the|your|a new)|validate your|update your (mobile|email)|we have sent a code|publicly viewable|display name|your new password|six-digit)/i;
+  const FIN_DURO = /^(from your site articles|related articles around the web|national aeronautics and space administration|story source|cite this page|explore more|references?|referencias|fuentes|bibliograf[ií]a|fuentes consultadas|about the authors?|sobre (el autor|la autora)|comments?( \(\d+\))?|comentarios|los mejores comentarios|join the (conversation|discussion)|view comments|topics|tags|temas( de inter[eé]s)?|latest (articles|news|stories)|most (popular|read)|lo m[aá]s (le[ií]do|visto)|trending( now| topics)?|more stories|m[aá]s noticias|otras webs|s[ií]guenos|follow us|en xataka hablamos)\b.{0,40}$/i;
+  const FIN_SUAVE = /^(related( stories| articles| topics| terms| content| reading| coverage)?|you may (also )?like|you might (also )?like|recommended|read (more|next|also)|more (from|on|like|about)|keep reading|see also|what to read next|editor'?s (picks?|choice)|sign up|subscribe|newsletters?|get (the|our)|stay (up|on)|join (our|us)|today'?s best|best deals?|shop|te (puede|podr[ií]a) interesar|tambi[eé]n te|relacionad[ao]s?|art[ií]culos? relacionad|m[aá]s (en|sobre|de)|lee tambi[eé]n|suscr[ií]bete|bolet[ií]n|recomendad|no te pierdas|ofertas?|en (espinof|xataka|genbeta|applesfera|trendencias|directo al paladar|muy interesante)\b)/i;
+  const BASURA = new RegExp([
+    'affiliate commission', 'purchase through links', 'comisi[oó]n por (estos|las compras|cada)', 'enlaces? de afiliad', 'precio (podr[ií]a|puede) variar',
+    'submitting your information', 'terms (&|and) conditions', 'contact me with (news|offers)', 'receive email from us', 'confirm your public display name', 'already have an account',
+    'to your inbox', 'a tu (correo|bandeja|email)', 'sign up for (the|our)', 'sign (in|out|up)$', '^(sign|log) (in|out|up)\\b', '^my account', '^mi cuenta', '^start browsing', '^welcome\\b.{0,60}$',
+    'ad-?free', 'sin anuncios', 'premium access', 'acceso premium', 'exclusive (features|interviews|content)', '^(discover|get|try|join) (pro|plus|premium)\\b', '^choose your .{0,40}experience', '^unlock ',
+    '^(subscribe|suscr[ií]bete|suscribirse)\\b', '^(advertisement|publicidad|anuncio|patrocinado|sponsored)', '^skip (to|past)', '^ir al contenido', 'enable javascript', 'cookies? (policy|settings)|pol[ií]tica de (cookies|privacidad)|privacy policy',
+    'all rights reserved', 'todos los derechos reservados', '^follow .{2,60} on (x|twitter|facebook|google|bluesky|instagram|tiktok|linkedin|flipboard)', 'preferred source on google', 'google discover', 's[ií]guenos en',
+    '^(share|compartir)( this)?( article)?\\b.{0,40}$', '^copy link', '^enlace copiado', '^(facebook|twitter|x|whatsapp|reddit|pinterest|flipboard|linkedin|e-?mail)( |,|$)', '^social links navigation', '^(date|source|summary|fecha|creado|published|updated|publicado por|actualizado)\\s*:?\\s.{0,140}$', '^date: ?.{4,40}source:', '^(date|source|summary):', '^full story$', 'there was a problem', 'refresh the page', 'keep me informed', '^\\[x?\\]', "^i'm in\\b", 'this page will close', '^help us improve', 'follow topics and authors', '^disfruta de las mejores historias', '^una versi[oó]n de este art[ií]culo', '^join the .{2,30} family', 'best way to follow',
+    '^(view|see|check|ver) (deal|price|at|in|en|oferta|precio)', '^(buy|shop|comprar|save|ahorra)\\b.{0,80}$', '(\\$|€|£) ?\\d[\\d.,]* (at|from|en|on) (amazon|walmart|best buy|target|ebay|newegg|b&h|mediamarkt|pccomponentes|aliexpress)', '\\b(was|antes|rrp|pvp)\\b:? ?(\\$|€|£)?\\d', '^(cargando|loading)\\.*$', '^(see|ver|leer) (more|m[aá]s|\\d+ comentarios)',
+  ].join('|'), 'i');
+  const FIRMA = /^(?!(?:The|This|That|A|An|El|La|Los|Las|Un|Una|Este|Esta|In|On|For|One)\s)(\p{Lu}[\p{L}'’.-]+ ){2,4}(is|was|has been|served as|es|ha sido|fue) (an? |the |un |una |also )?([\p{L}'’.,-]+ ){0,7}(writer|editor|reporter|journalist|contributor|correspondent|columnist|historian|author|periodista|redactora?|divulgadora?|colaboradora?|autora?)\b/u;
+  const IMG_MALA = /logo|avatar|gravatar|author|headshot|profile|icon|sprite|badge|banner|promo|newsletter|subscri|suscri|magazine-?cover|affiliate|sponsor|advert|\/ads?\/|deal|offer|oferta|coupon|cup[oó]n|pixel|tracking|1x1|spacer|placeholder|flexi|\.svg(\?|$)|\.gif(\?|$)/i;
+
+  const palabrasDe = (s) => (s ? s.split(/\s+/).filter(Boolean).length : 0);
+  const cierra = (t) => /[.!?…:;]["'”’»)\]]*$/.test(t);
+  const denso = (b) => b.t === 'p' && b.x.length >= 90 && cierra(b.x) && (b.enl || 0) < 0.5 && !BASURA.test(b.x);
+  const fichas = (s) => new Set(plano(s).replace(/[^a-z0-9ñ ]/g, ' ').split(/\s+/).filter((w) => w.length > 2));
+  function parecido(a, b) {
+    const x = fichas(a), y = fichas(b);
+    if (x.size < 2 || y.size < 2) return 0;
+    let c = 0; x.forEach((w) => { if (y.has(w)) c++; });
+    return c / Math.max(3, Math.min(x.size, y.size));
+  }
+  function imagenBuena(b, url) {
+    if (IMG_MALA.test(b.src) || IMG_MALA.test(b.alt || '')) return false;
+    if (b.href && !/\.(jpe?g|png|webp|avif)(\?|$)/i.test(b.href)) return false; // enlaza a otra página: promoción o nota relacionada
+    const an = /[?&](?:w|width)=(\d+)/i.exec(b.src) || /resize=(\d+)/i.exec(b.src) || /[-_/](\d{2,4})x\d{2,4}\b/.exec(b.src);
+    return !an || Number(an[1]) >= 300;
+  }
+
+  function limpiar(bloques, { titulos = [], url = '', delHtml = false } = {}) {
+    // 1. inicio: el título de la nota. Un subtítulo parecido en medio del texto no cuenta.
+    const nombres = titulos.filter(Boolean);
+    const esTitulo = (b) => b.t === 'h' && nombres.some((t) => parecido(t, b.x) >= 0.6 && fichas(b.x).size >= fichas(t).size * 0.6);
+    const antes = (i) => bloques.slice(0, i).filter(denso).length;
+    let ini = bloques.findIndex((b) => b.nivel === 1 && esTitulo(b));
+    if (ini < 0) ini = bloques.findIndex(esTitulo);
+    if (ini > 0 && antes(ini) >= (delHtml ? 1 : 3)) ini = -1;
+    if (ini < 0 && !delHtml) {
+      const h1 = bloques.findIndex((b) => b.t === 'h' && b.nivel === 1 && !BASURA.test(b.x) && palabrasDe(b.x) >= 4);
+      const texto = bloques.findIndex((b, i) => denso(b) && bloques.slice(i, i + 8).filter(denso).length >= 3);
+      ini = h1 >= 0 && (texto < 0 || h1 < texto) ? h1 : Math.max(-1, texto - 1);
+    }
+    // En la página en HTML el artículo ya viene separado: una señal de final con mucho texto por delante es un recuadro
+    const total = bloques.filter(denso).length;
+    const esFinal = (i) => !delHtml || bloques.slice(i + 1).filter(denso).length <= Math.max(1, total * 0.3);
+
+    // 2. recorrido: se quedan los párrafos del artículo y sus imágenes
+    const out = [];
+    let palabras = 0, saltando = false, titulo = null, autor = '', fotos = 0;
+    const vistos = new Set();
+    const sumar = (b) => { if (titulo) { out.push(titulo); titulo = null; } out.push(b); if (b.x) palabras += palabrasDe(b.x); };
+    for (let i = ini + 1; i < bloques.length; i++) {
+      const b = bloques[i];
+      if (b.t === 'img') {
+        const clave = b.src.replace(/\?.*$/, '').split('/').slice(-2).join('/').replace(/-\d{2,4}(-\d{2}|x\d{2,4})?(?=\.\w+$)/, '');
+        if (saltando || fotos >= 12 || vistos.has(clave) || !imagenBuena(b, url)) continue;
+        vistos.add(clave); fotos++; out.push({ t: 'img', src: b.src, alt: b.alt || '' });
         continue;
       }
-      if (lineas.every((l) => /^\s*>/.test(l))) { const t = limpiarInline(trozo.replace(/^\s*>\s?/gm, '')); if (t) bloques.push({ t: 'q', x: t }); continue; }
-      if (/^[-*_]{3,}$/.test(trozo)) continue;
-      imgs.forEach((m) => agregarImg(m[2], m[1]));
-      if (sinImg.length > 1) bloques.push({ t: 'p', x: sinImg });
-      if (bloques.length > 300) break;
+      const x = b.x.trim();
+      if (!x) continue;
+      const previo = out[out.length - 1], enl = b.enl || 0;
+
+      if (b.t === 'li') {
+        let j = i; while (j < bloques.length && bloques[j].t === 'li') j++;
+        const grupo = bloques.slice(i, j), largo = grupo.reduce((s, g) => s + g.x.length, 0) / grupo.length, enlM = grupo.reduce((s, g) => s + (g.enl || 0), 0) / grupo.length;
+        i = j - 1;
+        if (saltando || largo < 24 || enlM > 0.6) continue;
+        grupo.filter((g) => !BASURA.test(g.x)).forEach((g) => sumar({ t: 'li', x: g.x }));
+        continue;
+      }
+
+      const corto = x.length < 90 && !cierra(x);
+      const rotulo = b.t === 'h' || corto || (b.neg && x.length < 110);
+      if (rotulo && FIN_DURO.test(x) && palabras >= 60 && esFinal(i)) break;
+      if (rotulo && b.t !== 'h' && enl > 0.6) continue;               // enlace suelto a otra nota
+      if (rotulo && (FIN_DURO.test(x) || FIN_SUAVE.test(x))) { saltando = true; titulo = null; continue; }
+      if (CUENTA.test(x) && x.length < 260 && palabras >= 60 && esFinal(i)) break;   // formularios de la cuenta al pie
+      if (FIRMA.test(x) && x.length < 700) { if (palabras >= 60 && esFinal(i)) break; continue; }
+      if (b.t === 'p' && x.replace(/[^\p{L}\d]/gu, '').length < 6) continue;
+      if (BASURA.test(x) && x.length < 420) { if (b.t === 'h') { saltando = true; titulo = null; } continue; }
+
+      if (b.t === 'h' || (b.neg && x.length < 110 && palabras > 0)) {
+        if (enl > 0.6) { saltando = true; titulo = null; continue; } // titular de otra nota
+        if (esTitulo({ t: 'h', x })) continue;
+        titulo = palabras ? { t: 'h', x: x.replace(/[:.]$/, '') } : null; // antes del primer párrafo es la bajada
+        continue;
+      }
+      if (b.t === 'cap' || b.ital || /^\(?(image|photo|foto|imagen)( credit)?:/i.test(x)) {
+        if (previo?.t === 'img' && x.length < 400) out.push({ t: 'cap', x }); else if (b.ital && !saltando && cierra(x) && x.length > 40) sumar({ t: 'p', x });
+        continue;
+      }
+      if (enl > 0.6 && x.length < 240) continue;
+      if (b.t === 'q') { if (x.length > (saltando ? 60 : 20)) { saltando = false; sumar({ t: 'q', x }); } continue; }
+      const firma = /^(?:by|por|written by|escrito por)\s+((?:\p{Lu}[\p{L}'’.-]+|de|del|la|van|von)(?:\s+(?:\p{Lu}[\p{L}'’.-]+|de|del|la|van|von)){0,4})/u.exec(x.replace(/^(By|Por|Written by|Escrito por)\b/, (m) => m.toLowerCase()).replace(/\s+(published|last updated|updated|publicado|on|el)\b.*$/i, ''));
+      if (firma && palabras < 40 && x.length < 140) { autor = autor || `Por ${firma[1]}`; continue; }
+      if (corto && x.length < 70) continue;                          // etiquetas sueltas, botones, fechas
+      if (saltando) { if (x.length < 120 || !cierra(x) || enl > (x.length > 250 ? 0.75 : 0.4)) continue; saltando = false; }
+      sumar({ t: 'p', x: x.replace(/\s*\((image|photo) credit:[^)]*\)\s*$/i, '') });
     }
-    // quita encabezados antes del primer párrafo (titular repetido)
-    const primerP = bloques.findIndex((b) => b.t === 'p');
-    const finales = bloques.filter((b, i) => !(b.t === 'h' && i < primerP));
-    const palabras = finales.filter((b) => TIPOS_TEXTO.has(b.t)).reduce((s, b) => s + b.x.split(' ').length, 0);
-    if (palabras < 80) throw errorDe('No encontré el texto del artículo. Puede tener muro de pago.', 'bloqueo', `jina ${palabras} palabras`);
-    return { bloques: finales, palabras, autor };
+    // 3. cierre: sin imágenes, pies ni títulos colgando después del último párrafo
+    while (out.length && /^(img|cap|h)$/.test(out[out.length - 1].t)) out.pop();
+    return { bloques: out, palabras: out.reduce((s, b) => s + (b.x ? palabrasDe(b.x) : 0), 0), autor };
+  }
+
+  // Convierte el Markdown del lector externo en bloques con pistas
+  function desdeMarkdown(md, url, nota) {
+    const marca = md.indexOf('Markdown Content:');
+    const cuerpo = (marca >= 0 ? md.slice(marca + 17) : md).replace(/\r/g, '').replace(/^---\n[\s\S]*?\n---\n/, '');
+    const tituloPagina = ((/^Title:\s*(.+)$/m.exec(marca >= 0 ? md.slice(0, marca) : '') || [])[1] || '').replace(/\s+[|–-]\s+[^|–-]{2,30}$/, '');
+    const RE_IMG_ENL = /\[\s*!\[([^\]]*)\]\(([^)\s]+)[^)]*\)([^\]]*)\]\(([^)\s]+)[^)]*\)/g;
+    const RE_IMG = /!\[([^\]]*)\]\(([^)\s]+)[^)]*\)/g;
+    const enLinea = (t) => t.replace(RE_IMG_ENL, '$3').replace(RE_IMG, '').replace(/\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/<[^>]+>/g, '').replace(/\\([\\`*_{}[\]()#+\-.!|>~])/g, '$1').replace(/(\*\*|__|`)/g, '').replace(/(^|[\s(«“"'])[*_](?=\S)/g, '$1').replace(/(\S)[*_](?=[\s).,;:!?»”"']|$)/g, '$1').replace(/\s+/g, ' ').trim();
+    const pistas = (t) => {
+      const x = enLinea(t), sin = t.replace(RE_IMG_ENL, '[$3]($4)').replace(RE_IMG, '').trim();
+      const enl = [...sin.matchAll(/\[([^\]]*)\]\([^)]*\)/g)].reduce((s, m) => s + enLinea(m[1]).length, 0) / Math.max(1, x.length);
+      return { x, enl, neg: /^(\*\*|__)[^*_]+(\*\*|__):?$/.test(sin), ital: /^[*_][^*_].*[^*_][*_]$/s.test(sin) && !/^\*\*/.test(sin) };
+    };
+    const bloques = [];
+    const imagen = (src, alt, href) => {
+      try { src = new URL(src, url).href; } catch { return; }
+      if (/^https?:/.test(src)) bloques.push({ t: 'img', src, alt: (alt || '').replace(/^Image \d+:?\s*/i, ''), href });
+    };
+    const agregar = (t, texto, extra = {}) => {
+      const conEnlace = new Set();
+      for (const m of texto.matchAll(RE_IMG_ENL)) { conEnlace.add(m[2]); imagen(m[2], m[1], m[4]); }
+      for (const m of texto.replace(RE_IMG_ENL, '').matchAll(RE_IMG)) if (!conEnlace.has(m[2])) imagen(m[2], m[1]);
+      const p = pistas(texto);
+      if (p.x) bloques.push({ ...p, t, ...extra });
+    };
+    let parrafo = [], item = null;
+    const soltar = () => {
+      if (item != null) { agregar('li', item); item = null; }
+      if (!parrafo.length) return;
+      const largo = parrafo.reduce((n, l) => n + l.length, 0) / parrafo.length;
+      if (parrafo.length >= 3 && largo < 45) parrafo.forEach((l) => agregar('p', l)); // líneas cortas seguidas: un menú
+      else agregar('p', parrafo.join(' '));
+      parrafo = [];
+    };
+    for (const cruda of cuerpo.split('\n')) {
+      const linea = cruda.trim();
+      if (!linea || /^([-*_]\s*){3,}$/.test(linea) || /^\|/.test(linea)) {
+        if (/^-{3,}$/.test(linea) && parrafo.length === 1 && parrafo[0].length < 160) { const t = parrafo[0]; parrafo = []; agregar('h', t, { nivel: 2 }); } else soltar();
+        continue;
+      }
+      if (/^={3,}$/.test(linea)) { const t = parrafo.pop(); soltar(); if (t) agregar('h', t, { nivel: 1 }); continue; }
+      const enc = /^(?:\[\s*\]\([^)]*\)|<[^>]*>|\s)*(#{1,6})\s+(.+)$/.exec(linea);
+      if (enc) { soltar(); agregar('h', enc[2].replace(/\s+#+$/, ''), { nivel: enc[1].length }); continue; }
+      const li = /^(?:[-*+]|\d+[.)])\s+(.*)$/.exec(linea);
+      if (li) { soltar(); item = li[1]; continue; }
+      if (/^>/.test(linea)) { soltar(); const t = linea.replace(/^[>\s]+/, ''), u = bloques[bloques.length - 1]; if (t) { if (u?.t === 'q' && u.abierta) { u.x += ' ' + enLinea(t); } else agregar('q', t, { abierta: true }); } continue; }
+      if (item != null) { if (/^\s{2,}/.test(cruda)) { item += ' ' + linea; continue; } soltar(); }
+      parrafo.push(linea);
+    }
+    soltar();
+    return terminar(bloques, url, nota, tituloPagina, 'texto');
+  }
+
+  function terminar(crudos, url, nota, tituloPagina, via, autorPagina) {
+    const r = limpiar(crudos, { titulos: [nota?.tituloOriginal, nota?.titulo, tituloPagina], url, delHtml: via !== 'texto' });
+    if (r.palabras < 60) throw errorDe('No encontré el texto del artículo. Puede tener muro de pago.', 'bloqueo', `${via} ${r.palabras} palabras`);
+    return { bloques: r.bloques, palabras: r.palabras, autor: autorPagina || r.autor || '', via };
   }
 
   function aBloques(html, url) {
     const d = new DOMParser().parseFromString(`<div>${html}</div>`, 'text/html');
     const out = [];
-    const vistas = new Set();
     const txt = (el) => (el.textContent || '').replace(/\s+/g, ' ').trim();
+    const pistas = (el) => {
+      const x = txt(el), suma = (s) => [...el.querySelectorAll(s)].reduce((n, a) => n + txt(a).length, 0) / Math.max(1, x.length);
+      return { x, enl: suma('a[href]'), neg: suma('strong, b') > 0.95, ital: suma('em, i') > 0.95 };
+    };
     const img = (el) => {
       let s = el.getAttribute('src') || el.getAttribute('data-src') || '';
       if (!s || s.startsWith('data:')) {
         const ss = el.getAttribute('srcset') || el.getAttribute('data-srcset') || '';
-        s = ss ? ss.split(',').pop().trim().split(/\s+/)[0] : '';
+        s = ss ? ss.split(/,\s+/).pop().trim().split(/\s+/)[0] : '';
       }
       try { s = new URL(s, url).href; } catch { return; }
-      if (!/^https?:/.test(s) || vistas.has(s) || /pixel|tracking|1x1|spacer/i.test(s)) return;
-      vistas.add(s);
-      out.push({ t: 'img', src: s, alt: el.getAttribute('alt') || '' });
+      if (/^https?:/.test(s)) out.push({ t: 'img', src: s, alt: el.getAttribute('alt') || '', href: el.closest('a')?.getAttribute('href') || undefined });
     };
     const walk = (nodo) => {
       for (const el of nodo.children) {
-        if (out.length > 300) return;
+        if (out.length > 500) return;
         const tag = el.tagName;
-        if (/^H[1-6]$/.test(tag)) { const t = txt(el); if (t) out.push({ t: 'h', x: t }); }
-        else if (tag === 'P') { el.querySelectorAll('img').forEach(img); const t = txt(el); if (t.length > 1) out.push({ t: 'p', x: t }); }
+        if (/^H[1-6]$/.test(tag)) { const p = pistas(el); if (p.x) out.push({ t: 'h', nivel: Number(tag[1]), x: p.x, enl: p.enl }); }
+        else if (tag === 'P') { el.querySelectorAll('img').forEach(img); const p = pistas(el); if (p.x.length > 1) out.push({ t: 'p', ...p }); }
         else if (tag === 'IMG') img(el);
         else if (tag === 'PICTURE') { const i = el.querySelector('img'); if (i) img(i); }
         else if (tag === 'FIGURE') {
@@ -383,10 +521,10 @@
           const c = el.querySelector('figcaption');
           if (c && txt(c)) out.push({ t: 'cap', x: txt(c) });
         }
-        else if (tag === 'UL' || tag === 'OL') { for (const li of el.querySelectorAll(':scope > li')) { const t = txt(li); if (t) out.push({ t: 'li', x: t }); } }
-        else if (tag === 'BLOCKQUOTE') { const t = txt(el); if (t) out.push({ t: 'q', x: t }); }
-        else if (/^(SCRIPT|STYLE|IFRAME|VIDEO|AUDIO|SVG|BUTTON|FORM|NOSCRIPT|TABLE)$/.test(tag)) continue;
-        else if (!el.children.length) { const t = txt(el); if (t.length > 1) out.push({ t: 'p', x: t }); }
+        else if (tag === 'UL' || tag === 'OL') { for (const li of el.querySelectorAll(':scope > li')) { const p = pistas(li); if (p.x) out.push({ t: 'li', ...p }); } }
+        else if (tag === 'BLOCKQUOTE') { const p = pistas(el); if (p.x) out.push({ ...p, t: 'q' }); }
+        else if (/^(SCRIPT|STYLE|IFRAME|VIDEO|AUDIO|SVG|BUTTON|FORM|NOSCRIPT|TABLE|NAV|ASIDE|FOOTER|INPUT|SELECT)$/i.test(tag)) continue;
+        else if (![...el.children].some((c) => !/^(A|B|I|EM|STRONG|SPAN|SMALL|SUB|SUP|BR|CODE|TIME|MARK|U|ABBR|CITE)$/.test(c.tagName))) { const p = pistas(el); if (p.x.length > 1) out.push({ t: 'p', ...p }); }
         else walk(el);
       }
     };
@@ -394,27 +532,53 @@
     return out;
   }
 
-  function extraer(html, url) {
+  // Quita de la página lo que no es artículo antes de buscar el texto
+  function podarPagina(doc) {
+    const total = [...doc.querySelectorAll('p')].reduce((s, p) => s + p.textContent.length, 0) || 1;
+    const fuera = '[hidden], [style*="display:none" i], [style*="display: none" i], nav, aside, footer, form, dialog, iframe, button, [role="navigation"], [role="dialog"], [aria-hidden="true"], [class*="newsletter" i], [id*="newsletter" i], [class*="subscri" i], [class*="signup" i], [class*="promo" i], [class*="related" i], [class*="recommend" i], [class*="recirc" i], [class*="affiliate" i], [class*="hawk" i], [class*="deal" i], [class*="buying" i], [class*="product-card" i], [class*="sponsor" i], [class*="advert" i], [class*="ad-slot" i], [class*="social" i], [class*="share" i], [class*="comment" i], [class*="trending" i], [class*="most-popular" i], [class*="author-bio" i], [class*="kiosq" i], [class*="paywall" i], [class*="modal" i], [class*="popup" i], [class*="breadcrumb" i]';
+    for (const el of doc.querySelectorAll(fuera)) {
+      if (/^(HTML|BODY|MAIN|ARTICLE)$/.test(el.tagName) || el.querySelector('h1')) continue;
+      const suyo = [...el.querySelectorAll('p')].reduce((s, p) => s + p.textContent.length, 0);
+      if (suyo / total < 0.3) el.remove();
+    }
+  }
+
+  function extraer(html, url, nota, via = 'html') {
     if (typeof Readability !== 'function') throw new Error('Falta el módulo de lectura.');
     const doc = new DOMParser().parseFromString(html, 'text/html');
     const base = doc.createElement('base');
     base.href = url;
     doc.head && doc.head.prepend(base);
     doc.querySelectorAll('img').forEach((im) => {
-      const s = im.getAttribute('data-src') || im.getAttribute('data-lazy-src') || im.getAttribute('data-original');
+      const s = im.getAttribute('data-src') || im.getAttribute('data-lazy-src') || im.getAttribute('data-original') || im.getAttribute('data-pin-media');
       const actual = im.getAttribute('src') || '';
       if (s && (!actual || actual.startsWith('data:'))) im.setAttribute('src', s);
     });
+    // el sitio declara que el artículo completo es para suscriptores o registrados: se muestra solo lo que deja ver
+    const muro = /"isAccessibleForFree"\s*:\s*"?false/i.test(html);
+    podarPagina(doc);
+    const partido = muro ? null : cuerpoPartido(doc);
     const art = new Readability(doc, { charThreshold: 300 }).parse();
-    const largo = (art?.textContent || '').replace(/\s+/g, ' ').trim().length;
-    if (!art || largo < 300) { const e = new Error('No encontré el texto del artículo. Puede tener muro de pago o un formato especial.'); e.tipo = 'extraccion'; throw e; }
-    let bloques = aBloques(art.content, url);
-    // quita el titular repetido: encabezados antes del primer párrafo
-    const primerP = bloques.findIndex((b) => b.t === 'p');
-    bloques = bloques.filter((b, i) => !(b.t === 'h' && i < primerP));
-    if (!bloques.some((b) => b.t === 'p')) { const e = new Error('El artículo no tiene párrafos legibles.'); e.tipo = 'extraccion'; throw e; }
-    const palabras = bloques.filter((b) => TIPOS_TEXTO.has(b.t)).reduce((s, b) => s + b.x.split(' ').length, 0);
-    return { bloques, palabras, autor: art.byline || '' };
+    if (!art) throw errorDe('No encontré el texto del artículo.', 'extraccion', `${via} sin artículo`);
+    const autor = (art.byline || '').replace(/\s+/g, ' ').trim();
+    const entero = partido && partido.palabras > palabrasDe(art.textContent) * 1.25 ? partido.html : art.content;
+    const r = terminar(aBloques(entero, url), url, nota, art.title, via, autor.length < 90 ? autor.replace(/^by\s+/i, 'Por ').replace(/\s+(published|last updated|updated|(january|february|march|april|may|june|july|august|september|october|november|december|\d{1,2}[/ .]))\b.*$/i, '') : '');
+    r.parcial = muro && r.palabras < 250;
+    return r;
+  }
+
+  // Algunos sitios reparten el artículo en varios bloques iguales separados por anuncios
+  function cuerpoPartido(doc) {
+    const grupos = new Map();
+    for (const p of doc.querySelectorAll('p')) {
+      const c = p.parentElement, clase = c && typeof c.className === 'string' ? c.className.trim() : '';
+      if (!clase || !/content|body|article|post|entry|text/i.test(clase)) continue;
+      const k = c.tagName + '.' + clase, g = grupos.get(k) || { cajas: new Set(), palabras: 0 };
+      g.cajas.add(c); g.palabras += palabrasDe(p.textContent); grupos.set(k, g);
+    }
+    const mejor = [...grupos.values()].sort((a, b) => b.palabras - a.palabras)[0];
+    if (!mejor || mejor.cajas.size < 2 || mejor.cajas.size > 40 || mejor.palabras < 200) return null;
+    return { html: [...mejor.cajas].map((c) => c.innerHTML).join(''), palabras: mejor.palabras };
   }
 
   // ---------- Groq desde el dispositivo ----------
@@ -425,44 +589,52 @@
     return null;
   }
 
-  async function groq(system, user, { maxTokens = 6000 } = {}) {
+  // Cada modelo de Groq tiene su propio límite por minuto: si uno pide esperar, sigue el otro.
+  const pausa = {};              // modelo -> hora en que vuelve a estar libre
+  async function groq(system, user, { maxTokens = 3000 } = {}) {
     const key = (estado.ajustes.groqKey || '').trim();
-    if (!key) { const e = new Error('Falta tu clave de Groq.'); e.tipo = 'sinclave'; throw e; }
-    const modelos = [...new Set([estado.ajustes.modelo || MODELOS[0][0], 'openai/gpt-oss-20b'])];
-    let ultimoError = 'Groq no respondió.';
-    for (const modelo of modelos) {
-      let extras = modelo.includes('gpt-oss') ? { reasoning_effort: 'low' } : {};
-      let json = true;
-      for (let intento = 0; intento < 4; intento++) {
-        const body = { model: modelo, max_completion_tokens: maxTokens, messages: [{ role: 'system', content: system }, { role: 'user', content: user }], ...extras };
-        if (json) body.response_format = { type: 'json_object' };
-        let r;
-        try {
-          r = await pedir(GROQ_URL, { method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, body, timeout: 90000 });
-        } catch { ultimoError = 'Sin conexión con Groq.'; await dormir(1500); continue; }
-        const texto = r.texto;
-        if (r.ok) {
-          const data = extraerJson(texto);
-          const contenido = data?.choices?.[0]?.message?.content || '';
-          const res = extraerJson(contenido);
-          if (res) return { res, modelo };
-          ultimoError = 'Respuesta incompleta de Groq.';
-          continue;
-        }
-        if (r.status === 401) { const e = new Error('Tu clave de Groq no es válida.'); e.tipo = 'clave'; throw e; }
-        if (r.status === 429) {
-          if (/per day|TPD|RPD/i.test(texto)) { ultimoError = `Límite diario agotado en ${modelo}.`; break; }
-          const espera = Math.min(30, Number(r.header('retry-after')) || 6 * (intento + 1));
-          lectorEstado(`Groq pide esperar ${espera} s…`);
-          await dormir(espera * 1000);
-          continue;
-        }
-        if (r.status === 400 && /reasoning_effort/i.test(texto)) { extras = {}; continue; }
-        if (r.status === 400 && /json_validate_failed/i.test(texto)) { json = false; continue; }
-        if (r.status === 400 && /response_format/i.test(texto)) { json = false; continue; }
-        ultimoError = `Groq ${r.status}: ${texto.slice(0, 120)}`;
-        if (r.status === 404 || /model/i.test(texto)) break;
+    if (!key) throw errorDe('Falta tu clave de Groq.', 'sinclave');
+    let modelos = [...new Set([estado.ajustes.modelo || MODELOS[0][0], 'openai/gpt-oss-20b', 'openai/gpt-oss-120b'])];
+    const sinRazonar = new Set();
+    let ultimoError = 'Groq no respondió.', json = true, tope = maxTokens, fallos = 0;
+    while (modelos.length && fallos < 6) {
+      const ahora = Date.now();
+      const modelo = modelos.find((m) => (pausa[m] || 0) <= ahora);
+      if (!modelo) {
+        const falta = Math.min(...modelos.map((m) => pausa[m])) - ahora;
+        lectorEstado(`En espera ${Math.ceil(falta / 1000)} s`);
+        await dormir(Math.min(falta + 150, 3000));
+        continue;
       }
+      const body = { model: modelo, max_completion_tokens: tope, messages: [{ role: 'system', content: system }, { role: 'user', content: user }] };
+      if (modelo.includes('gpt-oss') && !sinRazonar.has(modelo)) body.reasoning_effort = 'low';
+      if (json) body.response_format = { type: 'json_object' };
+      let r;
+      try {
+        r = await pedir(GROQ_URL, { method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, body, timeout: 90000 });
+      } catch { ultimoError = 'Sin conexión con Groq.'; fallos++; await dormir(1500); continue; }
+      const texto = r.texto;
+      if (r.ok) {
+        const res = extraerJson(extraerJson(texto)?.choices?.[0]?.message?.content || '');
+        if (res) return { res, modelo };
+        ultimoError = 'Respuesta incompleta de Groq.'; fallos++; tope = Math.min(8000, Math.round(tope * 1.7));
+        continue;
+      }
+      if (r.status === 401) throw errorDe('Tu clave de Groq no es válida.', 'clave');
+      if (r.status === 429) {
+        if (/per day|TPD|RPD/i.test(texto)) { ultimoError = 'Llegaste al límite diario gratuito de Groq. Mañana se renueva.'; modelos = modelos.filter((m) => m !== modelo); continue; }
+        const seg = Number(r.header('retry-after')) || Number((/try again in ([\d.]+)s/i.exec(texto) || [])[1]) || 8;
+        pausa[modelo] = Date.now() + Math.min(65, Math.max(1, seg)) * 1000;
+        fallos += 0.5;
+        continue;
+      }
+      fallos++;
+      if (r.status === 413 || /too large|reduce the length/i.test(texto)) { ultimoError = 'El texto es muy largo para este modelo.'; tope = Math.round(tope * 0.6); modelos = modelos.length > 1 ? [...modelos.slice(1), modelo] : modelos; continue; }
+      if (r.status === 400 && /reasoning_effort/i.test(texto)) { sinRazonar.add(modelo); continue; }
+      if (r.status === 400 && /json_validate_failed/i.test(texto)) { json = false; tope = Math.min(8000, Math.round(tope * 1.5)); continue; }
+      if (r.status === 400 && /response_format/i.test(texto)) { json = false; continue; }
+      ultimoError = `Groq respondió ${r.status}.`;
+      if (r.status === 404 || /model/i.test(texto)) modelos = modelos.filter((m) => m !== modelo); else await dormir(1200);
     }
     throw new Error(ultimoError);
   }
@@ -493,9 +665,9 @@ Responde SOLO con JSON: {"t":["...", "..."]}`;
     const grupos = lotes(indices, art.bloques);
     let hechos = 0;
     for (const grupo of grupos) {
-      if (esLectorDe(art.id)) lectorEstado(`Traduciendo ${hechos + 1}/${grupos.length}…`);
-      const textos = grupo.map((i) => art.bloques[i].x);
-      const { res, modelo } = await groq(SYS_TRADUCIR, JSON.stringify({ t: textos }));
+      if (esLectorDe(art.id)) lectorEstado(grupos.length > 1 ? `Traduciendo ${hechos + 1} de ${grupos.length}` : 'Traduciendo');
+      const textos = grupo.map((i) => art.bloques[i].x), pedido = JSON.stringify({ t: textos });
+      const { res, modelo } = await groq(SYS_TRADUCIR, pedido, { maxTokens: Math.round(pedido.length / 2.2) + 700 });
       const t = Array.isArray(res?.t) ? res.t : [];
       grupo.forEach((i, k) => { if (typeof t[k] === 'string' && t[k].trim()) art.tr[i] = t[k].trim(); });
       art.modelo = modelo;
@@ -515,27 +687,40 @@ Responde SOLO con JSON: {"t":["...", "..."]}`;
     await Repo.guardarArticulo(art);
   }
 
+  // Sin conexión, un artículo guardado con una versión anterior se limpia sin volver a bajarlo
+  function limpiarVieja(art, n) {
+    const r = limpiar(art.bloques, { titulos: [n.tituloOriginal, n.titulo], url: n.url });
+    if (r.palabras < 60) return art;
+    const tr = new Map(art.bloques.map((b, i) => [b.x, art.tr?.[i]]));
+    const nuevo = { ...art, bloques: r.bloques, palabras: r.palabras, tr: {} };
+    r.bloques.forEach((b, i) => { if (b.x && tr.get(b.x)) nuevo.tr[i] = tr.get(b.x); });
+    return nuevo;
+  }
+
   // Descarga (o recupera) el artículo y, si toca, lo traduce. Una sola tarea por nota.
   function cargarArticulo(n, { traducirAhora = estado.ajustes.autoTraducir, forzar = false } = {}) {
     const clave = n.id;
     if (enCurso.has(clave)) return enCurso.get(clave);
     const p = (async () => {
       let art = await Repo.articulo(n.id);
-      if (!art || !art.bloques?.length) {
-        if (!forzar && fuenteBloqueada(n.fuente)) throw errorDe(`${n.fuente} bloquea la lectura automática de sus artículos.`, 'bloqueo', 'fuente marcada como bloqueada');
+      const vieja = art?.bloques?.length && art.v !== VERSION_TEXTO ? art : null;
+      if (!art?.bloques?.length || vieja) {
+        if (!vieja && !forzar && fuenteBloqueada(n.fuente)) throw errorDe(`${n.fuente} bloquea la lectura automática de sus artículos.`, 'bloqueo', 'fuente marcada como bloqueada');
         let ex;
         try {
-          ex = await obtenerArticulo(n.url, (txt) => { if (esLectorDe(n.id)) lectorEstado(txt); });
+          ex = await obtenerArticulo(n, (txt) => { if (esLectorDe(n.id)) lectorEstado(txt); });
         } catch (e) {
-          if (e.tipo === 'bloqueo') registrarResultado(n.fuente, false);
-          throw e;
+          if (vieja) { ex = null; art = limpiarVieja(vieja, n); }
+          else {
+            if (e.tipo === 'bloqueo') registrarResultado(n.fuente, false);
+            throw e;
+          }
         }
-        registrarResultado(n.fuente, true);
-        // la firma repetida como primer párrafo no aporta
-        const i0 = ex.bloques.findIndex((b) => b.t === 'p');
-        if (i0 >= 0 && /^(by|por|written by|escrito por)\s\S.{2,60}$/i.test(ex.bloques[i0].x) && !/[.;]$/.test(ex.bloques[i0].x)) { if (!ex.autor) ex.autor = ex.bloques[i0].x; ex.bloques.splice(i0, 1); }
-        art = { id: n.id, url: n.url, idioma: esIngles(n) ? 'en' : 'es', bloques: ex.bloques, palabras: ex.palabras, autor: ex.autor, tr: {}, descargado: Date.now() };
-        await Repo.guardarArticulo(art);
+        if (ex) {
+          registrarResultado(n.fuente, true);
+          art = { v: VERSION_TEXTO, id: n.id, url: n.url, via: ex.via, intentos: ex.intentos, parcial: !!ex.parcial, idioma: esIngles(n) ? 'en' : 'es', bloques: ex.bloques, palabras: ex.palabras, autor: ex.autor, tr: {}, descargado: Date.now() };
+          await Repo.guardarArticulo(art);
+        }
       }
       if (esLectorDe(n.id)) { lector.art = art; pintarLector(); }
       if (traducirAhora && necesitaTraduccion(art) && estado.ajustes.groqKey) {
@@ -1009,6 +1194,7 @@ Responde SOLO con JSON: {"t":["...", "..."]}`;
     const i = capas.indexOf(nombre);
     if (i >= 0) capas.splice(i, 1);
     if (nombre === 'seccion') return mostrarVista('hoy');
+    if (nombre === 'lector') guardarPosicion(); // antes de ocultarlo: después ya no se puede medir
     $('#' + nombre).hidden = true;
     if (nombre === 'hoja') alCerrarHoja();
     if (nombre === 'lector') alCerrarLector();
@@ -1082,7 +1268,6 @@ Responde SOLO con JSON: {"t":["...", "..."]}`;
   }
 
   function alCerrarLector() {
-    guardarPosicion();
     const id = lector.nota?.id;
     Object.assign(lector, { nota: null, art: null, error: null, puntos: false });
     if (ancho.matches) { $('#lector').hidden = false; pintarLectorVacio(); if (id) refrescarFilas(id); } else render({ conservar: true });
@@ -1092,7 +1277,7 @@ Responde SOLO con JSON: {"t":["...", "..."]}`;
     const n = lector.nota;
     if (!n) return;
     lector.error = null;
-    lector.estado = 'Abriendo la noticia';
+    lector.estado = 'Abriendo';
     pintarLector();
     cargarArticulo(n, { forzar })
       .then((art) => {
@@ -1126,7 +1311,10 @@ Responde SOLO con JSON: {"t":["...", "..."]}`;
     if (lector.modo === 'es' && art.idioma === 'en') return art.tr?.[i] ?? b.x;
     return b.x;
   }
+  const nombreFoto = (u) => { try { return decodeURIComponent(new URL(u).pathname.split('/').pop()).replace(/\.\w+$/, '').replace(/[-_](\d{2,4}(x\d{2,4}|-\d{2})?|og|scaled|portada)$/gi, ''); } catch { return u; } };
+  const mismaFoto = (a, b) => a === b || (nombreFoto(a).length > 7 && nombreFoto(a) === nombreFoto(b));
   function htmlBloque(art, b, i) {
+    if (b.t === 'img' && lector.nota?.imagen && mismaFoto(b.src, lector.nota.imagen)) return '';
     if (b.t === 'img') return `<figure class="lec-fig"><img src="${esc(urlSegura(b.src))}" alt="${esc(b.alt)}" loading="lazy" referrerpolicy="no-referrer"></figure>`;
     const pendiente = lector.modo === 'es' && art.idioma === 'en' && art.tr?.[i] == null && estado.ajustes.groqKey && enCurso.has(art.id) ? ' pendiente' : '';
     const tag = { h: 'h2', p: 'p', li: 'li', q: 'blockquote', cap: 'p' }[b.t] || 'p';
@@ -1179,13 +1367,14 @@ Responde SOLO con JSON: {"t":["...", "..."]}`;
         if (!estado.ajustes.groqKey) cuerpo = avisoClave() + cuerpo;
         else if (!enCurso.has(n.id)) cuerpo = `<div class="lec-aviso"><p>Una parte del texto sigue en inglés.</p><button class="boton fuerte" data-lector="traducir"><span>Traducir ahora</span></button></div>${cuerpo}`;
       }
+      if (art.parcial) cuerpo += `<div class="lec-aviso final"><p><strong>${esc(n.fuente)} muestra solo el comienzo.</strong> El resto es para usuarios registrados o suscriptores.</p><a class="boton" href="${esc(urlSegura(n.url))}" target="_blank" rel="noopener">${icono('fuera')}<span>Seguir en ${esc(n.fuente)}</span></a></div>`;
     } else if (lector.error) {
       cuerpo = resumenPrevio(n) + avisoError(lector.error);
     } else {
       cuerpo = resumenPrevio(n) + `<div class="espera texto"><i></i><i></i><i></i><i></i></div>`;
     }
 
-    const conImagen = n.imagen && !(art && art.bloques.slice(0, 3).some((b) => b.t === 'img'));
+    const conImagen = !!n.imagen;
     const sig = siguienteDe(n.id);
     const y = raiz.scrollTop, mismo = raiz.dataset.id === n.id;
     raiz.hidden = false; raiz.dataset.id = n.id;
@@ -1210,7 +1399,7 @@ Responde SOLO con JSON: {"t":["...", "..."]}`;
     if (art && lector.volver != null) {
       const el = $(`#lecCuerpo [data-i="${lector.volver}"]`);
       lector.volver = null;
-      if (el) raiz.scrollTop = el.offsetTop + $('.lec-hoja', raiz).offsetTop - 90;
+      if (el) raiz.scrollTop += el.getBoundingClientRect().top - raiz.getBoundingClientRect().top - 88;
     }
     Voz.marcar();
   }
@@ -1231,7 +1420,7 @@ Responde SOLO con JSON: {"t":["...", "..."]}`;
         <button class="boton" data-lector="forzar"><span>Intentar de nuevo</span></button></div>${detalle}</div>`;
     }
     return `<div class="lec-aviso"><p><strong>No se pudo descargar el texto completo.</strong> ${esc(e.message || '')}</p>
-      <button class="boton" data-lector="forzar"><span>Intentar de nuevo</span></button>${detalle}</div>`;
+      <div class="acciones"><button class="boton fuerte" data-lector="forzar"><span>Intentar de nuevo</span></button>${e.tipo === 'pausa' ? `<a class="boton" href="${esc(urlSegura(esIngles(n) ? urlTraducida(n.url) : n.url))}" target="_blank" rel="noopener"><span>${esIngles(n) ? 'Leer traducida' : 'Abrir en el navegador'}</span></a>` : ''}</div>${detalle}</div>`;
   }
 
   function pintarTraducciones(art, indices) {
@@ -1257,7 +1446,7 @@ Responde SOLO con JSON: {"t":["...", "..."]}`;
   function medirAvance() {
     const raiz = $('#lector'), cuerpo = $('#lecCuerpo');
     if (!lector.nota || !cuerpo) return;
-    const ini = cuerpo.offsetTop, alto = cuerpo.offsetHeight;
+    const ini = cuerpo.getBoundingClientRect().top - raiz.getBoundingClientRect().top + raiz.scrollTop, alto = cuerpo.offsetHeight;
     lector.avance = lector.art ? Math.max(0, Math.min(1, (raiz.scrollTop + raiz.clientHeight - ini) / Math.max(1, alto))) : 0;
     if (raiz.scrollTop < 40) lector.avance = 0;
     const barra = $('#avance'); if (barra) barra.style.transform = `scaleX(${lector.avance})`;
@@ -1265,7 +1454,7 @@ Responde SOLO con JSON: {"t":["...", "..."]}`;
   }
   function guardarPosicion() {
     const n = lector.nota;
-    if (!n || !lector.art) return;
+    if (!n || !lector.art || $('#lector').hidden) return;
     const borde = $('#lector').getBoundingClientRect().top + 90;
     const el = $$('#lecCuerpo [data-i]').find((x) => x.getBoundingClientRect().bottom > borde);
     anotarLectura(n, { abierta: true, avance: Math.max(0, lector.avance || 0), bloque: el ? Number(el.dataset.i) : 0 });
@@ -1641,6 +1830,14 @@ Usa solo información del texto. No inventes ni opines. Responde SOLO con JSON: 
     if (im.tagName !== 'IMG') return;
     const f = im.closest('.fila');
     if (f && im.closest('.fila-img')) { im.closest('.fila-img').remove(); f.classList.remove('grande'); } else if (im.closest('.lec-fig')) im.closest('.lec-fig').remove(); else if (im.classList.contains('lec-foto')) im.remove();
+  }, true);
+
+  // íconos, retratos y carteles que pasaron el filtro por su dirección
+  document.addEventListener('load', (e) => {
+    const im = e.target;
+    if (im.tagName !== 'IMG' || !im.closest('.lec-fig')) return;
+    const { naturalWidth: w, naturalHeight: h } = im;
+    if (w && (w < 220 || h < 110 || w / h > 3)) im.closest('.lec-fig').remove();
   }, true);
 
   let buscaT;

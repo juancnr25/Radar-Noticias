@@ -147,12 +147,20 @@
       "dias": 4
     },
     {
-      "nombre": "Live Science",
-      "url": "https://www.livescience.com/feeds.xml",
+      "nombre": "New Atlas",
+      "url": "https://newatlas.com/index.rss",
       "categoria": "hallazgos",
       "idioma": "en",
       "max": 8,
       "dias": 4
+    },
+    {
+      "nombre": "Singularity Hub",
+      "url": "https://singularityhub.com/feed/",
+      "categoria": "hallazgos",
+      "idioma": "en",
+      "max": 5,
+      "dias": 8
     },
     {
       "nombre": "Space.com",

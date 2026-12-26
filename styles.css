@@ -240,7 +240,7 @@ a.enlace { display: inline-block; padding: 10px 0; font-weight: 400; text-decora
 /* ================= lector ================= */
 .lector { position: fixed; inset: 0; z-index: 30; overflow-y: auto; overscroll-behavior: contain; background: var(--fondo); scrollbar-width: thin; scrollbar-color: var(--linea) transparent; }
 .lec-barra { position: sticky; top: 0; z-index: 3; display: flex; align-items: center; padding: var(--sup) calc(6px + var(--der)) 0 calc(6px + var(--izq)); min-height: calc(52px + var(--sup)); background: var(--fondo); border-bottom: 1px solid var(--linea); }
-.lec-estado { flex: 1; min-width: 0; padding: 0 6px; color: var(--texto2); font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.lec-estado { flex: 1; min-width: 0; padding: 0 4px; color: var(--texto2); font-size: 14px; line-height: 1.12; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .avance { position: absolute; left: 0; right: 0; bottom: -1px; height: 2px; background: var(--cian); transform: scaleX(0); transform-origin: 0 50%; }
 .aa { font-size: 20px; font-weight: 600; }
 .idioma { display: flex; min-height: 44px; align-items: center; font-weight: 600; font-size: 14px; color: var(--texto3); }
@@ -268,6 +268,7 @@ a.enlace { display: inline-block; padding: 10px 0; font-weight: 400; text-decora
 .pendiente { opacity: .45; }
 .hablando { background: color-mix(in srgb, var(--cian) 17%, transparent); box-shadow: 0 0 0 7px color-mix(in srgb, var(--cian) 17%, transparent); border-radius: 2px; }
 .lec-aviso { margin: 0 0 24px; padding: 16px; border-radius: 10px; background: var(--capa); font: 400 17px/1.4 var(--sans); }
+.lec-aviso.final { margin: 26px 0 0; }
 .lec-aviso .boton { margin-top: 14px; } .lec-aviso .acciones { margin: 0; } .lec-aviso strong { font-weight: 600; }
 .detalle { margin-top: 12px; font: 400 12px/1.4 var(--mono); color: var(--texto3); overflow-wrap: anywhere; }
 .puntos { margin-top: 14px; padding: 16px; border-radius: 10px; background: var(--capa); font-size: 17px; line-height: 1.38; }
